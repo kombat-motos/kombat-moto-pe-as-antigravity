@@ -444,9 +444,10 @@ export const PurchaseOrdersModule: React.FC<PurchaseOrdersModuleProps> = ({
     setEditingOrderId(null);
   };
 
-  // Save Order (Draft or Final)
-  const handleSaveOrder = async (targetStatus: 'Rascunho' | 'Pendente') => {
-    if (targetStatus === 'Pendente') {
+  // Save Order (Draft or Selected Status: Pendente / Enviado / Cancelado / Rascunho)
+  const handleSaveOrder = async (overrideStatus?: 'Rascunho' | 'Pendente' | 'Enviado' | 'Cancelado') => {
+    const targetStatus = overrideStatus || orderStatus || 'Pendente';
+    if (targetStatus !== 'Rascunho') {
       if (!distributorId && !distributorName.trim()) {
         alert('Por favor, selecione ou informe o distribuidor.');
         return;
@@ -504,7 +505,11 @@ export const PurchaseOrdersModule: React.FC<PurchaseOrdersModuleProps> = ({
       setIsDirty(false);
       setIsModalOpen(false);
       await fetchData();
-      alert(`Pedido ${targetStatus === 'Rascunho' ? 'salvo como rascunho' : 'salvo com sucesso'}!`);
+      alert(
+        targetStatus === 'Rascunho'
+          ? 'Pedido salvo como rascunho!'
+          : `Pedido ${editingOrderId ? 'atualizado' : 'salvo'} com sucesso (Status: ${targetStatus.toUpperCase()})!`
+      );
       return { id: savedId, order_number: savedNumber };
     } catch (error: any) {
       console.error('Error saving purchase order:', error);
@@ -2030,7 +2035,7 @@ export const PurchaseOrdersModule: React.FC<PurchaseOrdersModuleProps> = ({
                 <button
                   type="button"
                   disabled={isSubmitting}
-                  onClick={() => handleSaveOrder('Pendente')}
+                  onClick={() => handleSaveOrder(orderStatus)}
                   className="px-6 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-xs transition-all shadow-lg shadow-rose-200 dark:shadow-none flex items-center gap-1.5 disabled:opacity-50"
                 >
                   {isSubmitting ? 'Salvando...' : editingOrderId ? 'Atualizar Pedido' : 'Salvar Pedido'}

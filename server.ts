@@ -971,7 +971,7 @@ try { db.exec("ALTER TABLE purchase_orders ADD COLUMN total_units REAL DEFAULT 0
 try { db.exec("ALTER TABLE purchase_orders ADD COLUMN has_unquoted_items INTEGER DEFAULT 0"); } catch (e) {}
 try { db.exec("ALTER TABLE purchase_orders ADD COLUMN cancelled_at TEXT"); } catch (e) {}
 try { db.exec("ALTER TABLE purchase_orders ADD COLUMN cancelled_reason TEXT"); } catch (e) {}
-try { db.exec("ALTER TABLE purchase_orders ADD COLUMN updated_at TEXT DEFAULT CURRENT_TIMESTAMP"); } catch (e) {}
+try { db.exec("ALTER TABLE purchase_orders ADD COLUMN updated_at TEXT"); } catch (e) {}
 
 try { db.exec("ALTER TABLE purchase_order_items ADD COLUMN product_id INTEGER"); } catch (e) {}
 try { db.exec("ALTER TABLE purchase_order_items ADD COLUMN code TEXT"); } catch (e) {}
@@ -6359,7 +6359,9 @@ ${promptText}`,
     } = req.body;
 
     const orderId = req.params.id;
-    const existing = db.prepare("SELECT * FROM purchase_orders WHERE id = ? AND user_id = ?").get(orderId, req.user!.id) as any;
+    const userRole = (req.user?.role || '').toUpperCase();
+    const isAdminOrGerente = userRole === 'ADMIN' || userRole === 'GERENTE';
+    const existing = db.prepare("SELECT * FROM purchase_orders WHERE id = ? AND (user_id = ? OR ? = 1)").get(orderId, req.user!.id, isAdminOrGerente ? 1 : 0) as any;
     if (!existing) {
       return res.status(404).json({ error: "Pedido não encontrado" });
     }
@@ -6443,7 +6445,7 @@ ${promptText}`,
             has_unquoted_items = ?,
             status = ?,
             updated_at = CURRENT_TIMESTAMP
-          WHERE id = ? AND user_id = ?
+          WHERE id = ?
         `).run(
           distributor_id || null,
           resolvedDistName,
@@ -6460,8 +6462,7 @@ ${promptText}`,
           totalUnits,
           hasUnquoted ? 1 : 0,
           orderStatus,
-          orderId,
-          req.user!.id
+          orderId
         );
 
         // Replace items
@@ -6508,19 +6509,21 @@ ${promptText}`,
 
   app.patch("/api/purchase_orders/:id/status", authenticateToken, (req, res) => {
     const { status, cancelled_reason } = req.body;
+    const userRole = (req.user?.role || '').toUpperCase();
+    const isAdminOrGerente = userRole === 'ADMIN' || userRole === 'GERENTE';
     try {
       if (status === 'Cancelado') {
         db.prepare(`
           UPDATE purchase_orders 
           SET status = ?, cancelled_at = CURRENT_TIMESTAMP, cancelled_reason = ?, updated_at = CURRENT_TIMESTAMP 
-          WHERE id = ? AND user_id = ?
-        `).run(status, cancelled_reason || 'Cancelado pelo usuário', req.params.id, req.user!.id);
+          WHERE id = ? AND (user_id = ? OR ? = 1)
+        `).run(status, cancelled_reason || 'Cancelado pelo usuário', req.params.id, req.user!.id, isAdminOrGerente ? 1 : 0);
       } else {
         db.prepare(`
           UPDATE purchase_orders 
           SET status = ?, updated_at = CURRENT_TIMESTAMP 
-          WHERE id = ? AND user_id = ?
-        `).run(status, req.params.id, req.user!.id);
+          WHERE id = ? AND (user_id = ? OR ? = 1)
+        `).run(status, req.params.id, req.user!.id, isAdminOrGerente ? 1 : 0);
       }
       res.json({ success: true });
     } catch (err: any) {
