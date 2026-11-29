@@ -58,11 +58,12 @@ export const WhatsAppModal: React.FC<WhatsAppModalProps> = ({
   if (!isOpen || !customer) return null;
 
   const phoneValidation = validateWhatsAppNumber(customer.whatsapp || customer.phone);
-  const totalPendente = selectedNotes.reduce((acc, n) => acc + (n.balance > 0 ? n.balance : n.original_value), 0);
+  const openSelectedNotes = selectedNotes.filter(n => Number(n.balance ?? 0) > 0 && n.status !== 'Pago' && n.status !== 'Negociado' && n.status !== 'Cancelado');
+  const totalPendente = openSelectedNotes.reduce((acc, n) => acc + Math.max(0, Number(n.balance ?? 0)), 0);
 
   const handleTemplateChange = (code: 'A' | 'B' | 'C' | 'D' | 'E') => {
     setSelectedTemplate(code);
-    const generated = buildWhatsAppMessage(code, customTemplates, customer, selectedNotes, { pixKey });
+    const generated = buildWhatsAppMessage(code, customTemplates, customer, openSelectedNotes, { pixKey });
     setMessageText(generated);
   };
 
@@ -72,7 +73,7 @@ export const WhatsAppModal: React.FC<WhatsAppModalProps> = ({
       return;
     }
 
-    const url = createWhatsAppUrl(phoneValidation.clean, messageText, preferWeb);
+    const url = createWhatsAppUrl(phoneValidation.formatted || phoneValidation.clean, messageText, preferWeb);
     window.open(url, '_blank');
     setOpenedInWhatsApp(true);
 

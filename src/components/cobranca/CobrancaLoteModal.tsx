@@ -39,6 +39,17 @@ export const CobrancaLoteModal: React.FC<CobrancaLoteModalProps> = ({
     eligibleCustomers.map(c => c.customer_id)
   );
 
+  // Sync eligible customers whenever modal opens
+  React.useEffect(() => {
+    if (isOpen) {
+      setSelectedCustomerIds(eligibleCustomers.map(c => c.customer_id));
+      setIsQueueActive(false);
+      setCurrentQueueIndex(0);
+      setQueueResults({});
+      setCurrentOpened(false);
+    }
+  }, [isOpen, customersWithDebts]);
+
   // Queue state
   const [isQueueActive, setIsQueueActive] = useState(false);
   const [currentQueueIndex, setCurrentQueueIndex] = useState(0);
@@ -78,10 +89,12 @@ export const CobrancaLoteModal: React.FC<CobrancaLoteModalProps> = ({
   };
 
   const currentCustomer = selectedCustomers[currentQueueIndex];
-  const currentValidation = currentCustomer ? validateWhatsAppNumber(currentCustomer.whatsapp || currentCustomer.phone) : { isValid: false, clean: '' };
+  const currentValidation = currentCustomer ? validateWhatsAppNumber(currentCustomer.whatsapp || currentCustomer.phone) : { isValid: false, clean: '', formatted: '' };
 
-  // Current message generated dynamically for current customer
-  const currentNotes = currentCustomer ? (currentCustomer.notes || []).filter(n => n.status !== 'Pago') : [];
+  // Current message generated dynamically ONLY for open notes with positive remaining balance
+  const currentNotes = currentCustomer
+    ? (currentCustomer.notes || []).filter(n => Number(n.balance ?? 0) > 0 && n.status !== 'Pago' && n.status !== 'Negociado' && n.status !== 'Cancelado')
+    : [];
   const currentMessage = currentCustomer ? buildWhatsAppMessage(
     currentNotes.length > 1 ? 'C' : 'B',
     customTemplates,
@@ -95,7 +108,7 @@ export const CobrancaLoteModal: React.FC<CobrancaLoteModalProps> = ({
       alert(`⚠️ Telefone inválido para ${currentCustomer.customer_name}.`);
       return;
     }
-    const url = createWhatsAppUrl(currentValidation.clean, currentMessage, true);
+    const url = createWhatsAppUrl(currentValidation.formatted || currentValidation.clean, currentMessage, true);
     window.open(url, '_blank');
     setCurrentOpened(true);
 

@@ -711,7 +711,7 @@ export default function App() {
   React.useEffect(() => {
     if (!user) return;
     if (userRole === 'ADMIN' || userRole === 'GERENTE') return; // Acesso completo/amplo
-    if (userRole === 'VENDEDOR' && !['dashboard', 'customers', 'quotes', 'crm', 'pdv', 'inventory', 'agendamentos', 'manual_inventory'].includes(activeTab)) {
+    if (userRole === 'VENDEDOR' && !['dashboard', 'customers', 'quotes', 'crm', 'pdv', 'inventory', 'agendamentos', 'manual_inventory', 'financial', 'cobranca'].includes(activeTab)) {
       setActiveTab('pdv');
     } else if (userRole === 'MECANICO' && !['dashboard', 'os', 'agendamentos', 'mechanics', 'services'].includes(activeTab)) {
       setActiveTab('os');
@@ -2762,9 +2762,11 @@ export default function App() {
       }
 
       try {
-        const currentDebt = (sales || [])
-          .filter(s => s && s.customer_id === customer.id && s.payment_status === 'Pendente')
-          .reduce((acc, s) => acc + (s.total || 0), 0);
+        const currentDebt = typeof (customer as any).debt_balance === 'number'
+          ? (customer as any).debt_balance
+          : (sales || [])
+              .filter(s => s && s.customer_id === customer.id && s.payment_status === 'Pendente')
+              .reduce((acc, s) => acc + Math.max(0, (s.total || 0) - (s.paid_total || 0)), 0);
 
         if (currentDebt + total > (customer.credit_limit || 0)) {
           const proceed = window.confirm(`Limite de crédito excedido! \nLimite: ${formatBRL(customer.credit_limit)} \nDívida Atual: ${formatBRL(currentDebt)} \nEsta Venda: ${formatBRL(total)} \n\nDeseja continuar mesmo assim?`);
@@ -2975,9 +2977,11 @@ export default function App() {
         return;
       }
 
-      const currentDebt = sales
-        .filter(s => s.customer_id === customer.id && s.payment_status === 'Pendente' && (!editingOS || s.id !== editingOS.id))
-        .reduce((acc, s) => acc + s.total, 0);
+      const currentDebt = typeof (customer as any).debt_balance === 'number'
+        ? Math.max(0, (customer as any).debt_balance - (editingOS ? Math.max(0, (editingOS.total || 0) - (editingOS.paid_total || 0)) : 0))
+        : sales
+            .filter(s => s.customer_id === customer.id && s.payment_status === 'Pendente' && (!editingOS || s.id !== editingOS.id))
+            .reduce((acc, s) => acc + Math.max(0, (s.total || 0) - (s.paid_total || 0)), 0);
 
       // Se for edição e o total não aumentou, não precisa bloquear
       const isEditingAndNotIncreasingDebt = editingOS && total <= editingOS.total;
@@ -3063,7 +3067,8 @@ export default function App() {
           total: newOS.total,
           payment_method: newOS.payment_method,
           moto_details: newOS.moto_details,
-          payment_status: newOS.payment_status,
+          payment_status: editingOS && (editingOS.paid_total || 0) >= newOS.total ? 'Pago' : newOS.payment_status,
+          paid_total: editingOS?.paid_total || 0,
           due_date: newOS.due_date,
           paid_date: newOS.paid_date,
           service_description: newOS.service_description,
@@ -3088,7 +3093,8 @@ export default function App() {
           type: newOS.type,
           date: newOS.date,
           moto_details: newOS.moto_details,
-          payment_status: newOS.payment_status,
+          payment_status: editingOS && (editingOS.paid_total || 0) >= newOS.total ? 'Pago' : newOS.payment_status,
+          paid_total: editingOS?.paid_total || 0,
           due_date: newOS.due_date,
           paid_date: newOS.paid_date,
           service_description: newOS.service_description,
@@ -3453,14 +3459,16 @@ export default function App() {
     for (let i = 0; i < sales.length; i++) {
       const s = sales[i];
       if (s.customer_id && s.payment_status === 'Pendente') {
-        debtByCustomer.set(s.customer_id, (debtByCustomer.get(s.customer_id) || 0) + (s.total || 0));
+        const rem = Math.max(0, (s.total || 0) - (s.paid_total || 0));
+        debtByCustomer.set(s.customer_id, (debtByCustomer.get(s.customer_id) || 0) + rem);
       }
     }
     const map = new Map<number, number>();
     for (let i = 0; i < customers.length; i++) {
-      const c = customers[i];
-      const debt = debtByCustomer.get(c.id) || 0;
-      map.set(c.id, Math.max(0, (c.credit_limit || 0) - debt));
+      const c: any = customers[i];
+      // Fonte única de verdade vinda do backend (`/api/customers` -> `credit.balance_cents`)
+      const debt = typeof c.debt_balance === 'number' ? c.debt_balance : (debtByCustomer.get(c.id) || 0);
+      map.set(c.id, Math.max(0, Number(((c.credit_limit || 0) - debt).toFixed(2))));
     }
     return map;
   }, [sales, customers]);
@@ -7486,7 +7494,11 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
               <div className="p-4 bg-rose-50 rounded-2xl border border-rose-100">
                 <p className="text-[10px] font-bold text-rose-500 uppercase">Total em Aberto (Fiado)</p>
                 <p className="text-2xl font-black text-rose-700">
-                  R$ {sales.filter(s => s.payment_method === 'Fiado' && s.payment_status === 'Pendente').reduce((acc, s) => acc + s.total, 0).toFixed(2)}
+                  R$ {(
+                    customers.some((c: any) => typeof c.debt_balance === 'number')
+                      ? customers.reduce((acc, c: any) => acc + (Number(c.debt_balance) || 0), 0)
+                      : sales.filter(s => s.payment_method === 'Fiado' && s.payment_status === 'Pendente').reduce((acc, s) => acc + Math.max(0, (s.total || 0) - (s.paid_total || 0)), 0)
+                  ).toFixed(2)}
                 </p>
               </div>
             </div>
@@ -7880,20 +7892,12 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
             />
           )}
           {hasAccess(['Administrador', 'Atendente']) && (
-            <>
-              <SidebarItem
-                icon={Target}
-                label="CRM / Vendas"
-                active={activeTab === 'crm'}
-                onClick={() => { setActiveTab('crm'); setIsSidebarOpen(false); }}
-              />
-              <SidebarItem
-                icon={ShieldAlert}
-                label="Cobranças"
-                active={activeTab === 'cobranca'}
-                onClick={() => { setActiveTab('cobranca'); setIsSidebarOpen(false); }}
-              />
-            </>
+            <SidebarItem
+              icon={Target}
+              label="CRM / Vendas"
+              active={activeTab === 'crm'}
+              onClick={() => { setActiveTab('crm'); setIsSidebarOpen(false); }}
+            />
           )}
           {hasAccess(['Administrador']) && (
             <SidebarItem
@@ -7911,11 +7915,11 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
               onClick={() => { setActiveTab('os'); setIsSidebarOpen(false); }}
             />
           )}
-          {hasAccess(['Administrador', 'Financeiro']) && (
+          {hasAccess(['Administrador', 'Financeiro', 'Atendente']) && (
             <SidebarItem
               icon={DollarSign}
               label="Financeiro"
-              active={activeTab === 'financial'}
+              active={activeTab === 'financial' || activeTab === 'cobranca'}
               onClick={() => { setActiveTab('financial'); setIsSidebarOpen(false); }}
             />
           )}
@@ -8114,14 +8118,18 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                   />
                 )}
                 {activeTab === 'cobranca' && (
-                  <CentralCobranca 
+                  <FinancialTab
+                    sales={financialSales}
+                    allSales={sales}
+                    products={products}
                     customers={customers}
-                    credits={credit}
-                    sales={sales}
                     companyData={companyData}
+                    companyLogo={companyLogo}
+                    localApi={localApi}
+                    fetchData={fetchData}
+                    formatBRL={formatBRL}
                     currentUser={user}
-                    onPrintReceipt={handlePrintReceipt}
-                    fetchCredits={fetchData}
+                    initialSubTab="cobrancas"
                   />
                 )}
                 {activeTab === 'pdv' && renderPDV()}
@@ -8155,6 +8163,7 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                     localApi={localApi}
                     fetchData={fetchData}
                     formatBRL={formatBRL}
+                    currentUser={user}
                   />
                 )}
                 {activeTab === 'orders' && renderOrders()}

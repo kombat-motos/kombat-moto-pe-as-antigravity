@@ -442,11 +442,12 @@ const BillingAutomationBox: React.FC<BillingAutomationBoxProps> = ({
             const fineRate = customer?.fine_rate ?? 2;
             const interestRate = customer?.interest_rate ?? 1;
 
+            const remainingBalance = Math.max(0, Number(((sale.total || 0) - (sale.paid_total || 0)).toFixed(2)));
             let notificationType: 'before' | 'on' | 'after' | null = null;
-            let totalWithCharges = sale.total;
+            let totalWithCharges = remainingBalance;
             let chargesDescription = '';
 
-            if (dueDate) {
+            if (dueDate && remainingBalance > 0) {
               const diffTime = today.getTime() - dueDate.getTime();
               const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
 
@@ -457,11 +458,11 @@ const BillingAutomationBox: React.FC<BillingAutomationBoxProps> = ({
               } else if (diffDays > 0) {
                 notificationType = 'after';
 
-                const fine = sale.total * (fineRate / 100);
+                const fine = remainingBalance * (fineRate / 100);
                 const monthlyInterest = interestRate / 100;
                 const dailyInterest = monthlyInterest / 30;
-                const interest = sale.total * dailyInterest * diffDays;
-                totalWithCharges = sale.total + fine + interest;
+                const interest = remainingBalance * dailyInterest * diffDays;
+                totalWithCharges = Number((remainingBalance + fine + interest).toFixed(2));
                 chargesDescription = `(Multa ${fineRate}% + Juros ${interestRate}% a.m.)`;
               }
             }

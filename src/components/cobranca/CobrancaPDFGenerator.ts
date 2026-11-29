@@ -338,7 +338,9 @@ export function generateConsolidatedPDF(
   const docNumber = `DEM-${Date.now().toString(36).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`;
   const emissionDate = formatDateBR(new Date().toISOString());
 
-  const notes = selectedNotes.length > 0 ? selectedNotes : customer.notes;
+  const notes = selectedNotes.length > 0
+    ? selectedNotes
+    : customer.notes.filter(n => Number(n.balance ?? 0) > 0 && n.status !== 'Pago' && n.status !== 'Cancelado' && n.status !== 'Negociado');
 
   let totalOriginal = 0;
   let totalPaid = 0;
@@ -347,7 +349,7 @@ export function generateConsolidatedPDF(
   let totalUpcoming = 0;
 
   notes.forEach(n => {
-    const bal = n.balance > 0 ? n.balance : n.original_value;
+    const bal = Math.max(0, Number(n.balance ?? 0));
     totalOriginal += n.original_value || 0;
     totalPaid += n.paid_value || 0;
     totalBalance += bal;
@@ -356,7 +358,7 @@ export function generateConsolidatedPDF(
   });
 
   const notesHtml = notes.map(n => {
-    const bal = n.balance > 0 ? n.balance : n.original_value;
+    const bal = Math.max(0, Number(n.balance ?? 0));
     let badge = '<span class="status-badge badge-upcoming">A Vencer</span>';
     if (n.status === 'Pago') badge = '<span class="status-badge badge-paid">Quitada</span>';
     else if (n.is_due_today) badge = '<span class="status-badge badge-today">Vence Hoje</span>';
@@ -495,7 +497,7 @@ export function generateIndividualPDF(
   const docNumber = `NOTA-${note.id}-${Date.now().toString(36).toUpperCase()}`;
   const emissionDate = formatDateBR(new Date().toISOString());
 
-  const balance = note.balance > 0 ? note.balance : note.original_value;
+  const balance = Math.max(0, Number(note.balance ?? 0));
   const effectivePix = pixKey || comp.cnpj || '12.802.931/0001-92';
 
   let badge = '<span class="status-badge badge-upcoming">A Vencer</span>';

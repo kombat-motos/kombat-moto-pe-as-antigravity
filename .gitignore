@@ -12,7 +12,9 @@ dist-server.js
 dist-server.js
 
 scratch/
+backups/
 *.db
+*.sqlite
 *.db.backup*
 *-DESKTOP-*.db
 *-DESKTOP-*.ts

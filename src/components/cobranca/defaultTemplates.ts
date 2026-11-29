@@ -165,28 +165,32 @@ export function buildWhatsAppMessage(
   // Substitui {cliente}
   message = message.replace(/\{cliente\}/g, firstName);
 
+  // Filtrar estritamente notas com saldo restante positivo (NUNCA cobrar valor original de nota parcial ou quitada!)
+  const openNotes = (selectedNotes || []).filter(n => Number(n.balance ?? 0) > 0 && n.status !== 'Pago' && n.status !== 'Negociado' && n.status !== 'Cancelado');
+
   // Se for Modelo C (Cobrança Agrupada)
   if (templateCode === 'C') {
-    const dynamicList = selectedNotes.map((n, idx) => {
+    const dynamicList = openNotes.map((n, idx) => {
       const numStr = n.identifier || `#${n.id}`;
       const dueStr = formatDateBR(n.due_date);
-      const valStr = formatCurrencyBRL(n.balance > 0 ? n.balance : n.original_value);
-      return `${idx + 1}. Nota ${numStr}\nVencimento: ${dueStr}\nSaldo: ${valStr}`;
+      const valStr = formatCurrencyBRL(Math.max(0, Number(n.balance ?? 0)));
+      const partialInfo = (n.paid_value || 0) > 0 ? ` (já pago: ${formatCurrencyBRL(n.paid_value)})` : '';
+      return `${idx + 1}. Nota ${numStr}\nVencimento: ${dueStr}\nSaldo restante: ${valStr}${partialInfo}`;
     }).join('\n\n');
 
-    const totalGeral = selectedNotes.reduce((acc, n) => acc + (n.balance > 0 ? n.balance : n.original_value), 0);
+    const totalGeral = openNotes.reduce((acc, n) => acc + Math.max(0, Number(n.balance ?? 0)), 0);
 
-    message = message.replace(/\{lista_notas\}/g, dynamicList || 'Nenhuma nota selecionada');
+    message = message.replace(/\{lista_notas\}/g, dynamicList || 'Nenhuma nota em aberto');
     message = message.replace(/\{total_geral\}/g, formatCurrencyBRL(totalGeral));
   } 
   // Se for Modelo A ou B (Individual)
   else if (templateCode === 'A' || templateCode === 'B') {
-    const singleNote = selectedNotes[0] || (customer.notes && customer.notes[0]);
+    const singleNote = openNotes[0] || (customer.notes || []).find(n => Number(n.balance ?? 0) > 0);
     if (singleNote) {
       const numStr = singleNote.identifier || `#${singleNote.id}`;
       const dueStr = formatDateBR(singleNote.due_date);
       const buyStr = formatDateBR(singleNote.sale_date);
-      const valStr = formatCurrencyBRL(singleNote.balance > 0 ? singleNote.balance : singleNote.original_value);
+      const valStr = formatCurrencyBRL(Math.max(0, Number(singleNote.balance ?? 0)));
       const atrasoStr = Math.max(0, singleNote.days_overdue);
 
       message = message.replace(/\{numero\}/g, numStr);

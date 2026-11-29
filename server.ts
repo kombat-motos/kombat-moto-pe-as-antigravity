@@ -15,6 +15,9 @@ import compression from 'compression';
 import { GoogleGenAI } from "@google/genai";
 import { createAIRouter } from "./server/modules/ai/ai.routes.js";
 import { createAIInstructionsRouter } from "./server/modules/ai-instructions/ai-instructions.routes.js";
+import { runFinancialMigration, toCents, fromCents, normalizePaymentMethod, computeDueStatus, computePaymentStatus, normalizeDateYMD, getTodayYMD } from "./server/modules/financial/financial.migration.js";
+import { FinancialService, FinancialValidationError } from "./server/modules/financial/financial.service.js";
+import { createFinancialRouter } from "./server/modules/financial/financial.routes.js";
 import { Jimp } from "jimp";
 import jsQR from "jsqr";
 import { readBarcodesFromImageFile } from "zxing-wasm";
@@ -924,26 +927,7 @@ try { db.exec("DELETE FROM credit WHERE sale_id IS NOT NULL AND sale_id NOT IN (
 try { db.exec("DELETE FROM collection_history WHERE credit_id IN (SELECT id FROM credit WHERE sale_id IN (SELECT id FROM sales WHERE payment_method != 'Fiado' AND charge_type != 'credito_30_dias' AND payment_status != 'Pendente'))"); } catch (e) {}
 try { db.exec("DELETE FROM credit WHERE sale_id IN (SELECT id FROM sales WHERE payment_method != 'Fiado' AND charge_type != 'credito_30_dias' AND payment_status != 'Pendente')"); } catch (e) {}
 
-try {
-  const missingCredits = db.prepare(`
-    SELECT * FROM sales 
-    WHERE payment_status = 'Pendente'
-      AND (payment_method = 'Fiado' OR charge_type = 'credito_30_dias')
-      AND id NOT IN (SELECT sale_id FROM credit WHERE sale_id IS NOT NULL)
-  `).all() as any[];
-  
-  if (missingCredits.length > 0) {
-    const insertCredit = db.prepare("INSERT INTO credit (user_id, customer_id, original_value, due_date, status, sale_id, parcel_number, total_parcels, identifier) VALUES (?, ?, ?, ?, 'Pendente', ?, 1, 1, ?)");
-    for (const sale of missingCredits) {
-      if (!sale.customer_id || !sale.due_date) continue;
-      const identifier = `VENDA-${sale.id.substring(0, 8).toUpperCase()}-01`;
-      const balance = sale.total - (sale.paid_total || 0);
-      if (balance > 0) {
-        insertCredit.run(sale.user_id, sale.customer_id, balance, sale.due_date, sale.id, identifier);
-      }
-    }
-  }
-} catch (e) {}
+// Unified Financial Migration runs safely below after base columns exist (non-destructive, preserves original_value & paid_total)
 try { db.exec("ALTER TABLE customers ADD COLUMN credit_block_reason TEXT"); } catch (e) {}
 try { db.exec("ALTER TABLE customers ADD COLUMN credit_blocked_at TEXT"); } catch (e) {}
 try { db.exec("ALTER TABLE customers ADD COLUMN credit_blocked_by INTEGER"); } catch (e) {}
@@ -1441,6 +1425,7 @@ async function startServer() {
   };
 
   // Helper to check if a customer has debts overdue by MORE THAN 30 days (Bloqueio automático a partir do 31º dia)
+  // FONTE ÚNICA DE VERDADE: consulta diretamente os saldos reais da tabela `credit`
   const checkIfCustomerHasOverdueOver30 = (customerId: number | string): boolean => {
     try {
       const cid = parseInt(String(customerId), 10);
@@ -1459,45 +1444,28 @@ async function startServer() {
         }
       } catch (custCheckErr) {}
 
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
+      const todayYMD = getTodayYMD();
 
-      // Checa vendas pendentes
-      const pendingSales = db.prepare(`
-        SELECT due_date, total, paid_total 
-        FROM sales 
-        WHERE customer_id = ? 
-          AND payment_status = 'Pendente' 
-          AND (payment_method = 'Fiado' OR charge_type = 'credito_30_dias')
+      // Checa tabela unificada `credit` (fonte única de verdade para dívidas)
+      const openCredits = db.prepare(`
+        SELECT due_date, original_value, original_cents, additions_cents, discounts_cents,
+               fine_applied, interest_applied, discount_applied, paid_value, paid_cents, balance_cents, status, payment_status
+        FROM credit
+        WHERE customer_id = ?
+          AND (payment_status IS NULL OR payment_status IN ('EM_ABERTO', 'PARCIALMENTE_PAGO'))
+          AND status NOT IN ('Pago', 'Cancelado', 'Negociado')
+          AND cancelled_at IS NULL
       `).all(cid) as any[];
 
-      for (const s of pendingSales) {
-        if ((s.total || 0) - (s.paid_total || 0) <= 0.01) continue;
-        const dueDate = parseDueDateToDate(s.due_date);
-        if (dueDate) {
-          dueDate.setHours(0, 0, 0, 0);
-          const diffDays = Math.floor((today.getTime() - dueDate.getTime()) / (1000 * 60 * 60 * 24));
-          if (diffDays > 30) return true; // Bloqueia a partir do 31º dia
-        }
-      }
-
-      // Checa tabela credit
-      const pendingCredits = db.prepare(`
-        SELECT due_date, original_value, paid_value, sale_id 
-        FROM credit 
-        WHERE customer_id = ? 
-          AND status IN ('Aberto', 'Pendente')
-      `).all(cid) as any[];
-
-      for (const c of pendingCredits) {
-        if (c.sale_id && pendingSales.some(s => s.id === c.sale_id)) continue;
-        if ((c.original_value || 0) - (c.paid_value || 0) <= 0.01) continue;
-        const dueDate = parseDueDateToDate(c.due_date);
-        if (dueDate) {
-          dueDate.setHours(0, 0, 0, 0);
-          const diffDays = Math.floor((today.getTime() - dueDate.getTime()) / (1000 * 60 * 60 * 24));
-          if (diffDays > 30) return true; // Bloqueia a partir do 31º dia
-        }
+      for (const c of openCredits) {
+        const origCents = c.original_cents !== null && c.original_cents !== undefined ? Number(c.original_cents) : toCents(c.original_value);
+        const addCents = c.additions_cents !== null && c.additions_cents !== undefined ? Number(c.additions_cents) : (toCents(c.fine_applied) + toCents(c.interest_applied));
+        const discCents = c.discounts_cents !== null && c.discounts_cents !== undefined ? Number(c.discounts_cents) : toCents(c.discount_applied);
+        const paidCents = c.paid_cents !== null && c.paid_cents !== undefined ? Number(c.paid_cents) : toCents(c.paid_value);
+        const balCents = Math.max(0, origCents + addCents - discCents - paidCents);
+        if (balCents <= 0) continue;
+        const due = computeDueStatus(c.due_date, balCents, 'EM_ABERTO', todayYMD);
+        if (due.days_overdue > 30) return true; // Bloqueia a partir do 31º dia
       }
 
       return false;
@@ -1507,36 +1475,40 @@ async function startServer() {
     }
   };
 
-  // Helper to calculate interest
+  // Helper to calculate interest over remaining balance (NEVER over original_value when partially paid!)
   const calculateCreditUpdate = (item: any) => {
-    if (item.status === 'Pago') return { ...item, total_updated: item.original_value, fine: 0, interest: 0, days_late: 0 };
+    const origCents = item.original_cents !== null && item.original_cents !== undefined ? Number(item.original_cents) : toCents(item.original_value);
+    const addCents = item.additions_cents !== null && item.additions_cents !== undefined ? Number(item.additions_cents) : (toCents(item.fine_applied) + toCents(item.interest_applied));
+    const discCents = item.discounts_cents !== null && item.discounts_cents !== undefined ? Number(item.discounts_cents) : toCents(item.discount_applied);
+    const paidCents = item.paid_cents !== null && item.paid_cents !== undefined ? Number(item.paid_cents) : toCents(item.paid_value);
+    const isCancelled = item.payment_status === 'CANCELADO' || item.status === 'Cancelado' || item.status === 'Negociado' || !!item.cancelled_at;
+    const balCents = isCancelled ? 0 : Math.max(0, origCents + addCents - discCents - paidCents);
+    const pStatus = computePaymentStatus(balCents, paidCents, isCancelled);
+    const due = computeDueStatus(item.due_date, balCents, pStatus);
+    const balance = fromCents(balCents);
 
-    const dueDate = parseDueDateToDate(item.due_date);
-    if (!dueDate) return { ...item, total_updated: item.original_value, fine: 0, interest: 0, days_late: 0 };
+    if (pStatus === 'QUITADO' || pStatus === 'CANCELADO' || balCents <= 0) {
+      return { ...item, balance, paid_value: fromCents(paidCents), payment_status: pStatus, due_status: due.due_status, total_updated: 0, fine: 0, interest: 0, days_late: 0 };
+    }
 
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    dueDate.setHours(0, 0, 0, 0);
-
-    if (today > dueDate) {
-      const diffTime = Math.abs(today.getTime() - dueDate.getTime());
-      const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-
-      const fine = item.original_value * 0.02;
-      const interest = item.original_value * (0.00033 * diffDays);
-      const totalUpdated = item.original_value + fine + interest;
-
+    if (due.is_overdue) {
+      const fine = Number((balance * 0.02).toFixed(2));
+      const interest = Number((balance * (0.00033 * due.days_overdue)).toFixed(2));
+      const totalUpdated = Number((balance + fine + interest).toFixed(2));
       return {
         ...item,
-        status: 'Atrasado',
+        balance,
+        paid_value: fromCents(paidCents),
+        payment_status: pStatus,
+        due_status: due.due_status,
         fine,
         interest,
-        days_late: diffDays,
+        days_late: due.days_overdue,
         total_updated: totalUpdated
       };
     }
 
-    return { ...item, total_updated: item.original_value, fine: 0, interest: 0, days_late: 0 };
+    return { ...item, balance, paid_value: fromCents(paidCents), payment_status: pStatus, due_status: due.due_status, total_updated: balance, fine: 0, interest: 0, days_late: 0 };
   };
 
   // Rate Limiting Persistente via SQLite
@@ -1750,6 +1722,31 @@ async function startServer() {
   // AI Router (Protegido por autenticação)
   app.use("/api/ai_assistant", authenticateToken, createAIRouter(db));
   app.use("/api/ai_instructions", authenticateToken, createAIInstructionsRouter(db));
+
+  // Unified Financial Engine & Migration (Fonte Única de Verdade)
+  const financialMigrationReport = runFinancialMigration(db);
+  console.log('[FINANCIAL MIGRATION]', JSON.stringify({
+    version: financialMigrationReport.version,
+    alreadyApplied: financialMigrationReport.alreadyApplied,
+    backfilledCreditsFromSales: financialMigrationReport.backfilledCreditsFromSales,
+    normalizedCredits: financialMigrationReport.normalizedCredits,
+    migratedLegacyPayments: financialMigrationReport.migratedLegacyPayments,
+    divergencesRecorded: financialMigrationReport.divergencesRecorded
+  }));
+
+  const financialService = new FinancialService(db, {
+    onAuditLog: (entry) => logAudit(entry),
+    onCreditEngineRefresh: () => {
+      try { runCreditAutomationEngine(); } catch (e) {}
+    }
+  });
+
+  app.use("/api/financial", createFinancialRouter({
+    service: financialService,
+    authenticateToken,
+    requirePermission,
+    hasPermission
+  }));
 
   // ==========================================
   // AUTH ROUTES BLINDADAS
@@ -2365,28 +2362,42 @@ async function startServer() {
   });
 
 
-  // Customers
+  // Customers (enriquecido com saldos reais da fonte única de verdade `credit`)
   app.get("/api/customers", authenticateToken, (req, res) => {
-    const customers = db.prepare("SELECT * FROM customers WHERE user_id = ? ORDER BY name ASC").all(req.user!.id) as any[];
+    const userRole = (req.user?.role || '').toUpperCase();
+    const isAdminOrStaff = ['ADMIN', 'GERENTE', 'VENDEDOR', 'MECANICO'].includes(userRole);
+    const customers = db.prepare("SELECT * FROM customers WHERE (user_id = ? OR ? = 1) ORDER BY name ASC").all(req.user!.id, isAdminOrStaff ? 1 : 0) as any[];
+    const debtMap = financialService.getCustomerDebtMap();
     
     // Auto-correção dinâmica: garante que inadimplentes > 30 dias fiquem bloqueados,
-    // mas PRESERVA O BLOQUEIO MANUAL de clientes bloqueados pelo usuário (blocked_for_sales = 1 ou credit_status = 'BLOQUEADO' / 'BLOQUEADO_MANUAL')!
+    // mas PRESERVA O BLOQUEIO MANUAL de clientes bloqueados pelo usuário!
     for (const cust of customers) {
+      const debt = debtMap.get(Number(cust.id));
+      cust.total_original_debt = debt ? debt.total_original : 0;
+      cust.total_paid_debt = debt ? debt.total_paid : 0;
+      cust.debt_balance = debt ? debt.debt_balance : 0;
+      cust.overdue_balance = debt ? debt.overdue_balance : 0;
+      cust.upcoming_balance = debt ? debt.upcoming_balance : 0;
+      cust.open_notes_count = debt ? debt.open_notes_count : 0;
+      cust.max_overdue_days = debt ? debt.max_overdue_days : 0;
+      cust.remaining_credit_limit = Math.max(0, Number(((Number(cust.credit_limit) || 0) - cust.debt_balance).toFixed(2)));
+
       if (cust.manual_unblocked === 1 || cust.credit_status === 'DESBLOQUEADO' || cust.credit_status === 'LIBERADO_MANUAL') {
         cust.credit_status = 'DESBLOQUEADO';
         cust.blocked_for_sales = 0;
-        continue; // Preserva o desbloqueio manual determinado pelo usuário
+        continue;
       }
       if (cust.blocked_for_sales === 1 || cust.credit_status === 'BLOQUEADO' || cust.credit_status === 'BLOQUEADO_MANUAL') {
-        continue; // Preserva o bloqueio manual determinado pelo usuário
+        continue;
       }
-      if (cust.credit_status && cust.credit_status === 'BLOQUEADO_AUTOMATICO') {
+      if (cust.credit_status && (cust.credit_status === 'BLOQUEADO_AUTOMATICO' || cust.credit_status === 'BLOQUEADO_AUTOMATICAMENTE')) {
         const isBlocked = checkIfCustomerHasOverdueOver30(cust.id);
         if (!isBlocked) {
           cust.credit_status = 'LIBERADO';
+          cust.blocked_for_sales = 0;
           cust.credit_block_reason = null;
           try {
-            db.prepare("UPDATE customers SET credit_status = 'LIBERADO', credit_block_reason = NULL, credit_blocked_at = NULL, credit_blocked_by = NULL WHERE id = ?").run(cust.id);
+            db.prepare("UPDATE customers SET credit_status = 'LIBERADO', blocked_for_sales = 0, credit_block_reason = NULL, credit_blocked_at = NULL, credit_blocked_by = NULL WHERE id = ?").run(cust.id);
           } catch (e) {}
         }
       }
@@ -3247,62 +3258,46 @@ async function startServer() {
       db.prepare("INSERT INTO sales (id, user_id, customer_id, customer_name, labor_value, commission, mechanic_id, mechanic_name, total, payment_method, payment_status, due_date, paid_date, type, date, moto_details, service_description, status, paid_total, motorcycle_id, motorcycle_km, charge_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(id, req.user!.id, safeCustId, customer_name, safeLabor, safeCommission, safeMechId, mechanic_name, safeTotal, payment_method, payment_status, due_date, paid_date, type, date, moto_details, service_description, status, safePaidTotal, safeMotoId, safeKm, safeChargeType);
       
-      // 1.5 Create Credit if needed
-      if ((safeChargeType === 'credito_30_dias' || payment_method === 'Fiado' || payment_status === 'Pendente') && safeCustId) {
-        const existingCredit = db.prepare("SELECT id FROM credit WHERE sale_id = ?").get(id);
-        if (!existingCredit) {
-          const numInstallments = parseInt(req.body.installments) || 1;
-          const baseValue = safeTotal / numInstallments;
-          const roundedValue = Math.round(baseValue * 100) / 100;
-          const remainder = Number((safeTotal - (roundedValue * numInstallments)).toFixed(2));
-          
-          let effectiveDueDate = due_date;
-          if (!effectiveDueDate) {
-            const custRow = db.prepare("SELECT billing_day FROM customers WHERE id = ?").get(safeCustId) as any;
-            const bDay = custRow?.billing_day;
-            const now = new Date();
-            const y = now.getFullYear();
-            const m = now.getMonth() + 1;
-            const d = now.getDate();
-            if (bDay && bDay >= 1 && bDay <= 31) {
-              let tY = y;
-              let tM = d <= bDay ? m : m + 1;
-              if (tM > 12) { tM = 1; tY++; }
-              const maxD = new Date(tY, tM, 0).getDate();
-              const fD = Math.min(bDay, maxD);
-              effectiveDueDate = `${tY}-${String(tM).padStart(2, '0')}-${String(fD).padStart(2, '0')}`;
-            } else {
-              const def = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
-              effectiveDueDate = `${def.getFullYear()}-${String(def.getMonth() + 1).padStart(2, '0')}-${String(def.getDate()).padStart(2, '0')}`;
-            }
-          }
-          const [year, month, day] = effectiveDueDate.split('T')[0].split('-').map(Number);
-          let currentDate = new Date(year, month - 1, day);
-          const originalDay = day;
+      // 1.5 Create Credit if needed (via Unified Financial Service — prevents OS+Sale duplicates & preserves upfront paid_total)
+      financialService.syncCreditOnSaleWrite({
+        saleId: id,
+        userId: req.user!.id,
+        customerId: safeCustId,
+        total: safeTotal,
+        paidTotal: safePaidTotal,
+        paymentMethod: payment_method,
+        paymentStatus: payment_status,
+        chargeType: safeChargeType,
+        dueDate: due_date,
+        issueDate: date,
+        saleType: type,
+        installments: parseInt(req.body.installments) || 1,
+        osId: req.body.os_id ? parseInt(req.body.os_id) : null
+      });
 
-          for (let i = 1; i <= numInstallments; i++) {
-            const isLast = i === numInstallments;
-            const parcelValue = isLast ? roundedValue + remainder : roundedValue;
-            
-            const identifier = `VENDA-${id.substring(0, 8).toUpperCase()}-${i.toString().padStart(2, '0')}`;
-            
-            const dateStr = `${currentDate.getFullYear()}-${String(currentDate.getMonth() + 1).padStart(2, '0')}-${String(currentDate.getDate()).padStart(2, '0')}`;
-
-            db.prepare("INSERT INTO credit (user_id, customer_id, original_value, due_date, status, sale_id, parcel_number, total_parcels, identifier) VALUES (?, ?, ?, ?, 'Pendente', ?, ?, ?, ?)")
-              .run(req.user!.id, safeCustId, parcelValue, dateStr, id, i, numInstallments, identifier);
-              
-            let nextMonth = currentDate.getMonth() + 1;
-            let nextYear = currentDate.getFullYear();
-            if (nextMonth > 11) {
-              nextMonth = 0;
-              nextYear++;
-            }
-            let nextDate = new Date(nextYear, nextMonth, originalDay);
-            if (nextDate.getMonth() !== nextMonth) {
-              nextDate = new Date(nextYear, nextMonth + 1, 0);
-            }
-            currentDate = nextDate;
+      // 1.6 Register Cash Flow entry for immediate paid non-Fiado sales (differentiated by payment method)
+      if (payment_status === 'Pago' && payment_method !== 'Fiado' && safeChargeType !== 'credito_30_dias' && safeTotal > 0) {
+        try {
+          const existingCash = db.prepare("SELECT id FROM cash_transactions WHERE sale_id = ? AND category = 'VENDA_A_VISTA'").get(id);
+          if (!existingCash) {
+            const openSession = db.prepare("SELECT id FROM cash_sessions WHERE status = 'Aberto' ORDER BY opened_at DESC LIMIT 1").get() as any;
+            const normMethod = normalizePaymentMethod(payment_method);
+            db.prepare(`
+              INSERT INTO cash_transactions (user_id, session_id, type, amount, description, created_at, payment_method, category, sale_id, operator_name)
+              VALUES (?, ?, 'Entrada', ?, ?, ?, ?, 'VENDA_A_VISTA', ?, ?)
+            `).run(
+              req.user!.id,
+              openSession ? openSession.id : null,
+              safeTotal,
+              `Venda #${String(id).substring(0, 8).toUpperCase()} - ${customer_name || 'Consumidor'} (${normMethod})`,
+              paid_date || date || new Date().toISOString(),
+              normMethod,
+              id,
+              req.user?.name || req.user?.username || 'Operador'
+            );
           }
+        } catch (cashSaleErr) {
+          console.warn('[CASH SALE ENTRY WARN]', cashSaleErr);
         }
       }
       
@@ -3379,74 +3374,37 @@ async function startServer() {
     }
 
     const runTransaction = db.transaction(() => {
-      // 1. Update Sale
+      // 1. Update Sale — PRESERVE existing paid_total from DB if client omitted or sent lower stale value on Fiado/OS edit!
+      const existingSaleRow = db.prepare("SELECT paid_total, payment_status, type, date FROM sales WHERE id = ?").get(req.params.id) as any;
       const safeTotal = parseFloat(total);
       const safeLabor = parseFloat(labor_value) || 0;
       const safeCommission = parseFloat(commission) || 0;
-      const safePaidTotal = payment_status === 'Pago' ? (parseFloat(paid_total) || safeTotal) : (parseFloat(paid_total) || 0);
+      const incomingPaid = paid_total !== undefined && paid_total !== null ? parseFloat(paid_total) : (existingSaleRow?.paid_total || 0);
+      const safePaidTotal = payment_status === 'Pago' ? (incomingPaid || safeTotal) : Math.max(incomingPaid || 0, Number(existingSaleRow?.paid_total || 0));
       const safeKm = parseInt(motorcycle_km) || 0;
       const safeCustId = parseInt(customer_id) || null;
       const safeMechId = parseInt(mechanic_id) || null;
       const safeMotoId = parseInt(motorcycle_id) || null;
       const safeChargeType = charge_type || 'vista';
 
-      db.prepare("UPDATE sales SET customer_id = ?, customer_name = ?, labor_value = ?, commission = ?, mechanic_id = ?, mechanic_name = ?, total = ?, payment_method = ?, payment_status = ?, due_date = ?, paid_date = ?, status = ?, moto_details = ?, service_description = ?, paid_total = ?, motorcycle_id = ?, motorcycle_km = ?, charge_type = ? WHERE id = ? AND user_id = ?")
-        .run(safeCustId, customer_name, safeLabor, safeCommission, safeMechId, mechanic_name, safeTotal, payment_method, payment_status, due_date, paid_date, status, moto_details, service_description, safePaidTotal, safeMotoId, safeKm, safeChargeType, req.params.id, req.user!.id);
+      db.prepare("UPDATE sales SET customer_id = ?, customer_name = ?, labor_value = ?, commission = ?, mechanic_id = ?, mechanic_name = ?, total = ?, payment_method = ?, payment_status = ?, due_date = ?, paid_date = ?, status = ?, moto_details = ?, service_description = ?, paid_total = ?, motorcycle_id = ?, motorcycle_km = ?, charge_type = ? WHERE id = ?")
+        .run(safeCustId, customer_name ?? null, safeLabor, safeCommission, safeMechId, mechanic_name ?? null, safeTotal, payment_method ?? 'Dinheiro', payment_status ?? 'Pendente', due_date ?? null, paid_date ?? null, status ?? null, moto_details ?? null, service_description ?? null, safePaidTotal, safeMotoId, safeKm, safeChargeType, req.params.id);
       
-      // 1.5 Update Credit if needed
-      if ((safeChargeType === 'credito_30_dias' || payment_method === 'Fiado' || payment_status === 'Pendente') && safeCustId) {
-        const existingCredits = db.prepare("SELECT id FROM credit WHERE sale_id = ?").all(req.params.id) as any[];
-        const targetStatus = payment_status === 'Pago' ? 'Pago' : 'Pendente';
-
-        if (existingCredits.length === 0) {
-          const numInstallments = parseInt(req.body.installments) || 1;
-          const baseValue = safeTotal / numInstallments;
-          const roundedValue = Math.round(baseValue * 100) / 100;
-          const remainder = Number((safeTotal - (roundedValue * numInstallments)).toFixed(2));
-          
-          let currentDate = new Date();
-          let originalDay = currentDate.getDate();
-          if (due_date) {
-            const parsed = parseDueDateToDate(due_date);
-            if (parsed) {
-              currentDate = parsed;
-              originalDay = currentDate.getDate();
-            }
-          }
-
-          for (let i = 1; i <= numInstallments; i++) {
-            const isLast = i === numInstallments;
-            const parcelValue = isLast ? Number((roundedValue + remainder).toFixed(2)) : roundedValue;
-            const identifier = `VENDA-${String(req.params.id).substring(0, 8).toUpperCase()}-${i.toString().padStart(2, '0')}`;
-            const dateStr = `${currentDate.getFullYear()}-${String(currentDate.getMonth() + 1).padStart(2, '0')}-${String(currentDate.getDate()).padStart(2, '0')}`;
-
-            db.prepare("INSERT INTO credit (user_id, customer_id, original_value, due_date, status, sale_id, parcel_number, total_parcels, identifier) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-              .run(req.user!.id, safeCustId, parcelValue, dateStr, targetStatus, req.params.id, i, numInstallments, identifier);
-              
-            let nextMonth = currentDate.getMonth() + 1;
-            let nextYear = currentDate.getFullYear();
-            if (nextMonth > 11) {
-              nextMonth = 0;
-              nextYear++;
-            }
-            let nextDate = new Date(nextYear, nextMonth, originalDay);
-            if (nextDate.getMonth() !== nextMonth) {
-              nextDate = new Date(nextYear, nextMonth + 1, 0);
-            }
-            currentDate = nextDate;
-          }
-        } else if (existingCredits.length === 1) {
-          db.prepare("UPDATE credit SET customer_id = ?, original_value = ?, due_date = ?, status = ? WHERE sale_id = ?")
-            .run(safeCustId, safeTotal, due_date || new Date().toISOString(), targetStatus, req.params.id);
-        } else {
-          db.prepare("UPDATE credit SET customer_id = ?, status = ? WHERE sale_id = ?")
-            .run(safeCustId, targetStatus, req.params.id);
-        }
-      } else {
-        // If sale is no longer Fiado/Credito, remove associated credits
-        db.prepare("DELETE FROM collection_history WHERE credit_id IN (SELECT id FROM credit WHERE sale_id = ?)").run(req.params.id);
-        db.prepare("DELETE FROM credit WHERE sale_id = ?").run(req.params.id);
-      }
+      // 1.5 Sync Credit via Unified Financial Service (NEVER wipes out paid_cents on OS edits!)
+      financialService.syncCreditOnSaleWrite({
+        saleId: req.params.id,
+        userId: req.user!.id,
+        customerId: safeCustId,
+        total: safeTotal,
+        paidTotal: safePaidTotal,
+        paymentMethod: payment_method,
+        paymentStatus: payment_status,
+        chargeType: safeChargeType,
+        dueDate: due_date,
+        issueDate: existingSaleRow?.date,
+        saleType: existingSaleRow?.type || 'Balcão',
+        installments: parseInt(req.body.installments) || 1
+      });
       
       // 2. Reversal logic for stock ONLY if items/sale_items provided
       const itemsToUpdate = Array.isArray(sale_items) ? sale_items : (Array.isArray(req.body.items) ? req.body.items : null);
@@ -3667,38 +3625,98 @@ async function startServer() {
   app.post("/api/sales/:id/cancel", authenticateToken, handleCancelSale);
   app.delete("/api/sales/:id", authenticateToken, handleCancelSale);
 
-  app.patch("/api/sales/:id/partial-payment", authenticateToken, (req, res) => {
-    const { paid_total, payment_status, paid_date } = req.body;
+  // Legacy partial-payment route — now routed through the Unified Financial Service (atomic, synced, audited!)
+  app.patch("/api/sales/:id/partial-payment", authenticateToken, requirePermission('receivables:collect'), (req, res) => {
+    const { paid_total, payment_status, paid_date, payment_method, observation, idempotency_key } = req.body;
     try {
-      if (paid_total !== undefined) {
-        db.prepare("UPDATE sales SET paid_total = ?, payment_status = ?, paid_date = ? WHERE id = ? AND user_id = ?")
-          .run(paid_total, payment_status, paid_date, req.params.id, req.user!.id);
+      const sale = db.prepare("SELECT * FROM sales WHERE id = ?").get(req.params.id) as any;
+      if (!sale) return res.status(404).json({ error: "Venda não encontrada." });
+
+      // Ensure a credit row exists for this sale
+      let openCredits = db.prepare(`
+        SELECT * FROM credit
+        WHERE sale_id = ? AND (payment_status IS NULL OR payment_status IN ('EM_ABERTO', 'PARCIALMENTE_PAGO'))
+          AND status NOT IN ('Pago', 'Cancelado', 'Negociado') AND cancelled_at IS NULL
+        ORDER BY due_date ASC, id ASC
+      `).all(sale.id) as any[];
+
+      if (openCredits.length === 0 && sale.customer_id) {
+        financialService.syncCreditOnSaleWrite({
+          saleId: sale.id,
+          userId: sale.user_id || req.user!.id,
+          customerId: sale.customer_id,
+          total: sale.total,
+          paidTotal: sale.paid_total || 0,
+          paymentMethod: 'Fiado',
+          paymentStatus: 'Pendente',
+          chargeType: sale.charge_type || 'credito_30_dias',
+          dueDate: sale.due_date,
+          issueDate: sale.date,
+          saleType: sale.type
+        });
+        openCredits = db.prepare(`
+          SELECT * FROM credit
+          WHERE sale_id = ? AND (payment_status IS NULL OR payment_status IN ('EM_ABERTO', 'PARCIALMENTE_PAGO'))
+            AND status NOT IN ('Pago', 'Cancelado', 'Negociado') AND cancelled_at IS NULL
+          ORDER BY due_date ASC, id ASC
+        `).all(sale.id) as any[];
+      }
+
+      if (openCredits.length === 0 || !sale.customer_id) {
+        return res.status(400).json({ error: "Esta venda não possui saldo em aberto." });
+      }
+
+      const currentPaidCents = openCredits.reduce((acc, c) => acc + (c.paid_cents ?? toCents(c.paid_value)), 0);
+      const currentBalCents = openCredits.reduce((acc, c) => acc + (c.balance_cents ?? Math.max(0, toCents(c.original_value) - toCents(c.paid_value))), 0);
+
+      let deltaCents = 0;
+      if (req.body.amount !== undefined) {
+        deltaCents = toCents(req.body.amount);
+      } else if (paid_total !== undefined) {
+        deltaCents = toCents(paid_total) - currentPaidCents;
       } else if (payment_status === 'Pago') {
-        db.prepare("UPDATE sales SET paid_total = total, payment_status = ?, paid_date = ? WHERE id = ? AND user_id = ?")
-          .run(payment_status, paid_date, req.params.id, req.user!.id);
-      } else {
-        db.prepare("UPDATE sales SET payment_status = ?, paid_date = ? WHERE id = ? AND user_id = ?")
-          .run(payment_status, paid_date, req.params.id, req.user!.id);
+        deltaCents = currentBalCents;
       }
-      if (payment_status === 'Pago') {
-        db.prepare("UPDATE credit SET status = 'Pago' WHERE sale_id = ?").run(req.params.id);
-        setTimeout(() => {
-          try { runCreditAutomationEngine(); } catch (e) { console.error(e); }
-        }, 100);
+
+      if (deltaCents <= 0) {
+        return res.status(400).json({ error: "Valor de pagamento inválido ou nota já quitada." });
       }
-      res.json({ success: true });
-    } catch (err) {
+      if (deltaCents > currentBalCents) {
+        return res.status(400).json({ error: "Valor informado excede o saldo devedor da nota." });
+      }
+
+      const result = financialService.receivePayment({
+        customer_id: Number(sale.customer_id),
+        amount: fromCents(deltaCents),
+        payment_date: paid_date,
+        payment_method: payment_method || 'Dinheiro',
+        mode: openCredits.length === 1 ? 'NOTA_ESPECIFICA' : 'LOTE',
+        credit_id: openCredits.length === 1 ? openCredits[0].id : undefined,
+        selected_credit_ids: openCredits.map(c => c.id),
+        observation: observation || `Recebimento da venda #${String(sale.id).slice(-6).toUpperCase()}`,
+        received_by: req.user?.name || req.user?.username,
+        idempotency_key,
+        operator_user_id: req.user!.id,
+        operator_username: req.user!.username,
+        operator_role: req.user!.role
+      });
+
+      res.json(result);
+    } catch (err: any) {
+      if (err instanceof FinancialValidationError) {
+        return res.status(err.statusCode).json({ error: err.message, code: err.code });
+      }
       console.error(err);
-      res.status(500).json({ error: "Erro ao atualizar pagamento" });
+      res.status(500).json({ error: err.message || "Erro ao atualizar pagamento" });
     }
   });
 
   app.patch("/api/sales/:id/due-date", authenticateToken, (req, res) => {
     const { due_date } = req.body;
     try {
-      db.prepare("UPDATE sales SET due_date = ? WHERE id = ? AND user_id = ?")
-        .run(due_date, req.params.id, req.user!.id);
-      db.prepare("UPDATE credit SET due_date = ? WHERE sale_id = ?").run(due_date, req.params.id);
+      const normDue = normalizeDateYMD(due_date);
+      db.prepare("UPDATE sales SET due_date = ? WHERE id = ?").run(normDue, req.params.id);
+      db.prepare("UPDATE credit SET due_date = ?, updated_at = CURRENT_TIMESTAMP WHERE sale_id = ?").run(normDue, req.params.id);
       res.json({ success: true });
     } catch (err) {
       console.error(err);
@@ -3706,27 +3724,56 @@ async function startServer() {
     }
   });
 
-  // Credit / Fiado
+  // Credit / Fiado (unified read + routed payment)
   app.get("/api/credit", authenticateToken, (req, res) => {
-    const creditItems = db.prepare("SELECT cr.*, c.name as customer_name, c.whatsapp, c.neighborhood FROM credit cr JOIN customers c ON cr.customer_id = c.id WHERE cr.user_id = ?").all(req.user!.id);
+    const userRole = (req.user?.role || '').toUpperCase();
+    const isAdminOrStaff = ['ADMIN', 'GERENTE', 'VENDEDOR'].includes(userRole);
+    const creditItems = db.prepare(`
+      SELECT cr.*, c.name as customer_name, c.whatsapp, c.neighborhood
+      FROM credit cr
+      JOIN customers c ON cr.customer_id = c.id
+      WHERE (cr.user_id = ? OR ? = 1)
+    `).all(req.user!.id, isAdminOrStaff ? 1 : 0);
     res.json(creditItems.map(calculateCreditUpdate));
   });
-  app.patch("/api/credit/:id/pay", authenticateToken, (req, res) => {
-    db.prepare("UPDATE credit SET status = 'Pago' WHERE id = ? AND user_id = ?").run(req.params.id, req.user!.id);
-    res.json({ success: true });
+
+  app.patch("/api/credit/:id/pay", authenticateToken, requirePermission('receivables:collect'), (req, res) => {
+    try {
+      const cr = db.prepare("SELECT * FROM credit WHERE id = ?").get(req.params.id) as any;
+      if (!cr) return res.status(404).json({ error: "Título não encontrado." });
+      const balCents = cr.balance_cents ?? Math.max(0, toCents(cr.original_value) - toCents(cr.paid_value));
+      if (balCents <= 0) return res.status(400).json({ error: "Título já quitado." });
+
+      const result = financialService.receivePayment({
+        customer_id: Number(cr.customer_id),
+        amount: fromCents(balCents),
+        payment_method: req.body?.payment_method || 'Dinheiro',
+        mode: 'NOTA_ESPECIFICA',
+        credit_id: Number(cr.id),
+        observation: req.body?.observation || 'Quitação integral de título',
+        received_by: req.user?.name || req.user?.username,
+        idempotency_key: req.body?.idempotency_key,
+        operator_user_id: req.user!.id,
+        operator_username: req.user!.username,
+        operator_role: req.user!.role
+      });
+      res.json(result);
+    } catch (err: any) {
+      if (err instanceof FinancialValidationError) {
+        return res.status(err.statusCode).json({ error: err.message });
+      }
+      res.status(500).json({ error: err.message });
+    }
   });
 
-  // Central de Cobrança APIs
+  // Central de Cobrança Legacy Dashboard -> unified source of truth
   app.get("/api/collections/dashboard", authenticateToken, (req, res) => {
-    const credits = db.prepare("SELECT * FROM credit WHERE user_id = ?").all(req.user!.id) as any[];
-    const customers = db.prepare("SELECT * FROM customers WHERE user_id = ?").all(req.user!.id) as any[];
-    
-    const stats = {
-      total_receivable: credits.filter(c => c.status === 'Aberto').reduce((acc, c) => acc + c.original_value - (c.paid_value || 0), 0),
-      total_overdue: credits.filter(c => c.status === 'Aberto' && new Date(c.due_date) < new Date()).reduce((acc, c) => acc + c.original_value - (c.paid_value || 0), 0),
-      blocked_customers: customers.filter(c => c.credit_status?.includes('BLOQUEADO')).length
-    };
-    res.json(stats);
+    const overview = financialService.getOverviewStats();
+    res.json({
+      total_receivable: overview.total_receivable,
+      total_overdue: overview.total_overdue,
+      blocked_customers: overview.blocked_customers_count
+    });
   });
 
   app.get("/api/collections/settings", authenticateToken, (req, res) => {
@@ -3880,166 +3927,73 @@ async function startServer() {
     res.json({ success: true });
   });
 
-  app.post("/api/credit/:id/pay-partial", authenticateToken, (req, res) => {
-    const { received_value, fine_applied, interest_applied, discount_applied, observation, customer_id, payment_method, is_total } = req.body;
-    
-    const credit = db.prepare("SELECT * FROM credit WHERE id = ? AND user_id = ?").get(req.params.id, req.user!.id) as any;
-    if (!credit) return res.status(404).json({error: 'Credit not found'});
+  app.post("/api/credit/:id/pay-partial", authenticateToken, requirePermission('receivables:collect'), (req, res) => {
+    try {
+      const { received_value, fine_applied, interest_applied, discount_applied, observation, customer_id, payment_method, idempotency_key } = req.body;
+      const cr = db.prepare("SELECT * FROM credit WHERE id = ?").get(req.params.id) as any;
+      if (!cr) return res.status(404).json({ error: 'Título não encontrado.' });
 
-    const new_paid_value = (credit.paid_value || 0) + received_value;
-    const new_status = is_total ? 'Pago' : 'Aberto';
-    
-    db.prepare(`
-      UPDATE credit 
-      SET paid_value = ?, fine_applied = ?, interest_applied = ?, discount_applied = ?, status = ?
-      WHERE id = ? AND user_id = ?
-    `).run(new_paid_value, 
-           (credit.fine_applied || 0) + (fine_applied || 0), 
-           (credit.interest_applied || 0) + (interest_applied || 0), 
-           (credit.discount_applied || 0) + (discount_applied || 0), 
-           new_status, req.params.id, req.user!.id);
-
-    db.prepare(`
-      INSERT INTO collection_history (user_id, customer_id, credit_id, action_type, message, status, metadata)
-      VALUES (?, ?, ?, ?, ?, 'Concluído', ?)
-    `).run(req.user!.id, customer_id, req.params.id, 
-           is_total ? 'PAGAMENTO' : 'PAGAMENTO_PARCIAL', 
-           observation || `Pagamento de R$ ${received_value} via ${payment_method}`,
-           JSON.stringify({ received_value, fine_applied, interest_applied, discount_applied, payment_method }));
-
-    // Sync back to sales table if all credits for this sale are paid
-    if (new_status === 'Pago' && credit.sale_id) {
-      const allCreditsForSale = db.prepare("SELECT status FROM credit WHERE sale_id = ?").all(credit.sale_id) as any[];
-      const allPaid = allCreditsForSale.every(c => c.status === 'Pago');
-      if (allPaid) {
-        db.prepare("UPDATE sales SET payment_status = 'Pago', paid_date = ? WHERE id = ?").run(new Date().toISOString(), credit.sale_id);
+      const result = financialService.receivePayment({
+        customer_id: Number(customer_id || cr.customer_id),
+        amount: Number(received_value),
+        payment_method: payment_method || 'Pix',
+        mode: 'NOTA_ESPECIFICA',
+        credit_id: Number(cr.id),
+        additions: (Number(fine_applied) || 0) + (Number(interest_applied) || 0),
+        discounts: Number(discount_applied) || 0,
+        observation: observation || '',
+        received_by: req.user?.name || req.user?.username,
+        idempotency_key,
+        operator_user_id: req.user!.id,
+        operator_username: req.user!.username,
+        operator_role: req.user!.role
+      });
+      res.json(result);
+    } catch (err: any) {
+      if (err instanceof FinancialValidationError) {
+        return res.status(err.statusCode).json({ error: err.message, code: err.code });
       }
+      res.status(500).json({ error: err.message });
     }
-
-    res.json({ success: true, status: new_status });
   });
 
   // ==========================================
-  // CENTRAL INTELIGENTE DE COBRANÇAS V4.0 APIs
+  // CENTRAL INTELIGENTE DE COBRANÇAS V4.0 APIs (FONTE ÚNICA DE VERDADE)
   // ==========================================
 
   app.get("/api/collections/dashboard-v4", authenticateToken, (req, res) => {
     try {
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-
-      const userRole = (req.user?.role || '').toUpperCase();
-      const isAdminOrGerente = userRole === 'ADMIN' || userRole === 'GERENTE';
-
-      const credits = db.prepare(`
-        SELECT cr.*, c.name as customer_name, c.credit_status
-        FROM credit cr
-        JOIN customers c ON cr.customer_id = c.id
-        WHERE (cr.user_id = ? OR ? = 1)
-      `).all(req.user!.id, isAdminOrGerente ? 1 : 0) as any[];
-
-      const customers = db.prepare("SELECT * FROM customers WHERE (user_id = ? OR ? = 1)").all(req.user!.id, isAdminOrGerente ? 1 : 0) as any[];
-
-      const openCredits = credits.filter(c => c.status === 'Aberto' || c.status === 'Pendente' || c.status === 'Atrasado');
-
-      let totalReceivable = 0;
-      let totalOverdue = 0;
-      let totalUpcoming = 0;
-      const overdueCustomerIds = new Set<number>();
-
-      openCredits.forEach(c => {
-        const balance = Math.max(0, (c.original_value || 0) - (c.paid_value || 0));
-        totalReceivable += balance;
-
-        const dueDate = parseDueDateToDate(c.due_date);
-        if (dueDate) {
-          dueDate.setHours(0, 0, 0, 0);
-          if (dueDate < today) {
-            totalOverdue += balance;
-            overdueCustomerIds.add(c.customer_id);
-          } else {
-            totalUpcoming += balance;
-          }
-        }
-      });
-
-      const currentYearMonth = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`;
-      const paymentsThisMonth = db.prepare(`
-        SELECT SUM(amount_paid) as total_received 
-        FROM credit_payments 
-        WHERE user_id = ? AND payment_date LIKE ?
-      `).get(req.user!.id, `${currentYearMonth}%`) as any;
-
-      const salesPaidThisMonth = db.prepare(`
-        SELECT SUM(paid_total) as total_paid
-        FROM sales
-        WHERE user_id = ? AND paid_date LIKE ? AND payment_status = 'Pago'
-      `).get(req.user!.id, `${currentYearMonth}%`) as any;
-
-      const totalMonthReceived = Number(((paymentsThisMonth?.total_received || 0) + (salesPaidThisMonth?.total_paid || 0)).toFixed(2));
-
+      const overview = financialService.getOverviewStats();
       const collectionsSent = db.prepare(`
-        SELECT COUNT(*) as cnt 
-        FROM collection_history 
-        WHERE user_id = ? AND status IN ('ENVIADA', 'Concluído')
-      `).get(req.user!.id) as any;
+        SELECT COUNT(*) as cnt FROM collection_history WHERE status IN ('ENVIADA', 'Concluído')
+      `).get() as any;
       const collectionsSentCount = collectionsSent?.cnt || 0;
 
       const recoveredResult = db.prepare(`
-        SELECT SUM(cp.amount_paid) as total_recovered
-        FROM credit_payments cp
-        WHERE cp.user_id = ? 
-          AND cp.customer_id IN (
-            SELECT DISTINCT customer_id FROM collection_history WHERE user_id = ? AND status IN ('ENVIADA', 'Concluído')
+        SELECT COALESCE(SUM(amount_cents - COALESCE(reversed_amount_cents, 0)), 0) as net_cents
+        FROM financial_payments
+        WHERE status != 'ESTORNADO'
+          AND customer_id IN (
+            SELECT DISTINCT customer_id FROM collection_history WHERE status IN ('ENVIADA', 'Concluído')
           )
-      `).get(req.user!.id, req.user!.id) as any;
-      const recoveredAmount = Number((recoveredResult?.total_recovered || 0).toFixed(2));
-
-      const blockedCustomersCount = customers.filter(c => c.credit_status?.includes('BLOQUEADO')).length;
-
-      const totalOverdueAndRecovered = totalOverdue + recoveredAmount;
-      const recoveryRate = totalOverdueAndRecovered > 0 
-        ? Math.round((recoveredAmount / totalOverdueAndRecovered) * 100 * 10) / 10 
+      `).get() as any;
+      const recoveredAmount = fromCents(Number(recoveredResult?.net_cents || 0));
+      const totalOverdueAndRecovered = overview.total_overdue + recoveredAmount;
+      const recoveryRate = totalOverdueAndRecovered > 0
+        ? Math.round((recoveredAmount / totalOverdueAndRecovered) * 100 * 10) / 10
         : 0;
 
-      const aging = {
-        d1_15: 0,
-        d16_30: 0,
-        d31_60: 0,
-        d60_plus: 0
-      };
-
-      openCredits.forEach(c => {
-        const dueDate = parseDueDateToDate(c.due_date);
-        if (dueDate) {
-          dueDate.setHours(0, 0, 0, 0);
-          const diffDays = Math.floor((today.getTime() - dueDate.getTime()) / (1000 * 60 * 60 * 24));
-          const balance = Math.max(0, (c.original_value || 0) - (c.paid_value || 0));
-          if (diffDays > 0) {
-            if (diffDays <= 15) aging.d1_15 += balance;
-            else if (diffDays <= 30) aging.d16_30 += balance;
-            else if (diffDays <= 60) aging.d31_60 += balance;
-            else aging.d60_plus += balance;
-          }
-        }
-      });
-
       res.json({
-        totalReceivable: Number(totalReceivable.toFixed(2)),
-        totalOverdue: Number(totalOverdue.toFixed(2)),
-        totalUpcoming: Number(totalUpcoming.toFixed(2)),
-        totalMonthReceived,
-        overdueCustomersCount: overdueCustomerIds.size,
+        totalReceivable: overview.total_receivable,
+        totalOverdue: overview.total_overdue,
+        totalUpcoming: overview.total_upcoming,
+        totalMonthReceived: overview.received_month_debts,
+        overdueCustomersCount: overview.overdue_customers_count,
         collectionsSentCount,
         recoveredAmount,
-        blockedCustomersCount,
+        blockedCustomersCount: overview.blocked_customers_count,
         recoveryRate,
-        aging: {
-          d1_15: Number(aging.d1_15.toFixed(2)),
-          d16_30: Number(aging.d16_30.toFixed(2)),
-          d31_60: Number(aging.d31_60.toFixed(2)),
-          d60_plus: Number(aging.d60_plus.toFixed(2))
-        }
+        aging: overview.aging
       });
     } catch (err: any) {
       console.error("[Collections Dashboard Error]", err);
@@ -4049,246 +4003,62 @@ async function startServer() {
 
   app.get("/api/collections/grouped", authenticateToken, (req, res) => {
     try {
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-
-      const userRole = (req.user?.role || '').toUpperCase();
-      const isAdminOrGerente = userRole === 'ADMIN' || userRole === 'GERENTE';
-
-      const credits = db.prepare(`
-        SELECT cr.*, 
-               c.name as customer_name, c.nickname, c.whatsapp, c.cpf, c.cnpj, 
-               c.address, c.neighborhood, c.city, c.credit_status, c.credit_limit, c.credit_block_reason,
-               s.date as sale_date, s.moto_details, s.type as sale_type
-        FROM credit cr
-        JOIN customers c ON cr.customer_id = c.id
-        LEFT JOIN sales s ON cr.sale_id = s.id
-        WHERE (cr.user_id = ? OR ? = 1)
-        ORDER BY cr.due_date ASC
-      `).all(req.user!.id, isAdminOrGerente ? 1 : 0) as any[];
-
-      const customerMap = new Map<number, any>();
-
-      credits.forEach(cr => {
-        const balance = Number(((cr.original_value || 0) - (cr.paid_value || 0)).toFixed(2));
-        
-        let diffDays = 0;
-        let isOverdue = false;
-        let isDueToday = false;
-        const dueDate = parseDueDateToDate(cr.due_date);
-        if (dueDate) {
-          dueDate.setHours(0, 0, 0, 0);
-          diffDays = Math.floor((today.getTime() - dueDate.getTime()) / (1000 * 60 * 60 * 24));
-          isOverdue = diffDays > 0;
-          isDueToday = diffDays === 0;
-        }
-
-        const noteObj = {
-          id: cr.id,
-          sale_id: cr.sale_id,
-          identifier: cr.identifier || `NOTA-${cr.id}`,
-          original_value: cr.original_value,
-          paid_value: cr.paid_value || 0,
-          balance: balance,
-          due_date: cr.due_date,
-          sale_date: cr.sale_date || cr.created_at,
-          status: cr.status,
-          collection_status: cr.collection_status || 'PENDENTE',
-          last_collection_at: cr.last_collection_at,
-          next_collection_at: cr.next_collection_at,
-          promise_date: cr.promise_date,
-          promise_amount: cr.promise_amount,
-          parcel_number: cr.parcel_number || 1,
-          total_parcels: cr.total_parcels || 1,
-          moto_details: cr.moto_details || '',
-          days_overdue: diffDays,
-          is_overdue: isOverdue,
-          is_due_today: isDueToday
-        };
-
-        if (!customerMap.has(cr.customer_id)) {
-          customerMap.set(cr.customer_id, {
-            customer_id: cr.customer_id,
-            customer_name: cr.customer_name,
-            nickname: cr.nickname || '',
-            whatsapp: cr.whatsapp || '',
-            phone: cr.whatsapp || '',
-            cpf: cr.cpf || cr.cnpj || '',
-            address: cr.address || '',
-            neighborhood: cr.neighborhood || '',
-            city: cr.city || 'Andirá - PR',
-            credit_status: cr.credit_status || 'LIBERADO',
-            credit_limit: cr.credit_limit || 0,
-            credit_block_reason: cr.credit_block_reason || '',
-            notes: [],
-            total_original: 0,
-            total_paid: 0,
-            total_balance: 0,
-            total_overdue: 0,
-            total_upcoming: 0,
-            max_overdue_days: 0,
-            has_overdue: false,
-            open_notes_count: 0
-          });
-        }
-
-        const cGroup = customerMap.get(cr.customer_id);
-        cGroup.notes.push(noteObj);
-
-        if (cr.status === 'Aberto' || cr.status === 'Pendente' || cr.status === 'Atrasado') {
-          cGroup.total_original += cr.original_value || 0;
-          cGroup.total_paid += cr.paid_value || 0;
-          cGroup.total_balance += balance;
-          cGroup.open_notes_count++;
-
-          if (isOverdue) {
-            cGroup.total_overdue += balance;
-            cGroup.has_overdue = true;
-            if (diffDays > cGroup.max_overdue_days) {
-              cGroup.max_overdue_days = diffDays;
-            }
-          } else {
-            cGroup.total_upcoming += balance;
-          }
-        }
-      });
-
-      const groupedList = Array.from(customerMap.values()).map(g => ({
-        ...g,
-        total_original: Number(g.total_original.toFixed(2)),
-        total_paid: Number(g.total_paid.toFixed(2)),
-        total_balance: Number(g.total_balance.toFixed(2)),
-        total_overdue: Number(g.total_overdue.toFixed(2)),
-        total_upcoming: Number(g.total_upcoming.toFixed(2))
-      }));
-
-      res.json(groupedList);
+      res.setHeader('Cache-Control', 'no-store');
+      const grouped = financialService.getReceivablesGrouped({ sort: 'az', includePaidOnlyCustomers: true });
+      res.json(grouped);
     } catch (err: any) {
       console.error("[Collections Grouped Error]", err);
       res.status(500).json({ error: err.message });
     }
   });
 
-  app.post("/api/credit/batch-payment", authenticateToken, (req, res) => {
-    const { 
-      customer_id, 
-      selected_credit_ids, 
-      amount_paid, 
-      discount_applied, 
-      fine_applied, 
-      interest_applied, 
-      payment_method, 
-      received_by, 
-      observation 
+  app.post("/api/credit/batch-payment", authenticateToken, requirePermission('receivables:collect'), (req, res) => {
+    const {
+      customer_id,
+      selected_credit_ids,
+      amount_paid,
+      discount_applied,
+      fine_applied,
+      interest_applied,
+      payment_method,
+      received_by,
+      observation,
+      payment_date,
+      idempotency_key
     } = req.body;
 
-    if (!customer_id || !selected_credit_ids || !Array.isArray(selected_credit_ids) || selected_credit_ids.length === 0) {
-      return res.status(400).json({ error: "Parâmetros inválidos: informe o cliente e ao menos uma nota selecionada." });
-    }
-
-    const payVal = parseFloat(amount_paid);
-    if (isNaN(payVal) || payVal <= 0) {
-      return res.status(400).json({ error: "Valor de pagamento inválido." });
-    }
-
     try {
-      const receiptNumber = `REC-${Date.now().toString(36).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
-      const settledNotes: any[] = [];
+      const validIds = Array.isArray(selected_credit_ids)
+        ? selected_credit_ids.map(Number).filter(id => id > 0)
+        : [];
 
-      db.transaction(() => {
-        const credits = db.prepare(`
-          SELECT * FROM credit 
-          WHERE id IN (${selected_credit_ids.map(() => '?').join(',')}) AND user_id = ?
-          ORDER BY due_date ASC
-        `).all(...selected_credit_ids, req.user!.id) as any[];
-
-        let remainingPay = payVal;
-        const totalDiscount = parseFloat(discount_applied) || 0;
-        const totalFine = parseFloat(fine_applied) || 0;
-        const totalInterest = parseFloat(interest_applied) || 0;
-
-        for (let i = 0; i < credits.length; i++) {
-          const cr = credits[i];
-          const currentBal = Math.max(0, (cr.original_value || 0) - (cr.paid_value || 0));
-          if (currentBal <= 0) continue;
-
-          let payForThis = 0;
-          if (remainingPay >= currentBal) {
-            payForThis = currentBal;
-            remainingPay -= currentBal;
-          } else {
-            payForThis = remainingPay;
-            remainingPay = 0;
-          }
-
-          const newPaid = Number(((cr.paid_value || 0) + payForThis).toFixed(2));
-          const isNoteFullyPaid = newPaid >= (cr.original_value || 0) - 0.009;
-          const newStatus = isNoteFullyPaid ? 'Pago' : 'Aberto';
-
-          db.prepare(`
-            UPDATE credit 
-            SET paid_value = ?, status = ?, collection_status = ?
-            WHERE id = ? AND user_id = ?
-          `).run(newPaid, newStatus, isNoteFullyPaid ? 'QUITADA' : 'PARCIALMENTE_PAGA', cr.id, req.user!.id);
-
-          settledNotes.push({
-            credit_id: cr.id,
-            sale_id: cr.sale_id,
-            identifier: cr.identifier,
-            amount_applied: payForThis,
-            is_fully_paid: isNoteFullyPaid
-          });
-
-          if (cr.sale_id) {
-            const sale = db.prepare("SELECT total, paid_total FROM sales WHERE id = ?").get(cr.sale_id) as any;
-            if (sale) {
-              const newSalePaid = Number(((sale.paid_total || 0) + payForThis).toFixed(2));
-              const salePaid = newSalePaid >= (sale.total || 0) - 0.009;
-              db.prepare(`
-                UPDATE sales 
-                SET paid_total = ?, payment_status = ?, paid_date = ?
-                WHERE id = ? AND user_id = ?
-              `).run(newSalePaid, salePaid ? 'Pago' : 'Pendente', salePaid ? new Date().toISOString() : null, cr.sale_id, req.user!.id);
-            }
-          }
-
-          if (remainingPay <= 0 && i < credits.length - 1) {
-            break;
-          }
-        }
-
-        db.prepare(`
-          INSERT INTO credit_payments (
-            user_id, customer_id, amount_paid, discount_applied, fine_applied, interest_applied, 
-            payment_method, payment_date, received_by, receipt_number, observation, notes_settled
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?, ?)
-        `).run(
-          req.user!.id, customer_id, payVal, totalDiscount, totalFine, totalInterest,
-          payment_method || 'Pix', received_by || req.user!.username, receiptNumber,
-          observation || '', JSON.stringify(settledNotes)
-        );
-
-        db.prepare(`
-          INSERT INTO collection_history (user_id, customer_id, action_type, message, status, metadata)
-          VALUES (?, ?, 'PAGAMENTO_AGRUPADO', ?, 'Concluído', ?)
-        `).run(
-          req.user!.id, customer_id,
-          `Pagamento de R$ ${payVal.toFixed(2)} (${payment_method}) para ${settledNotes.length} nota(s). Recibo #${receiptNumber}.`,
-          JSON.stringify({ receiptNumber, payVal, settledNotes, payment_method, observation })
-        );
-      })();
-
-      setTimeout(() => {
-        try { runCreditAutomationEngine(); } catch (e) { console.error(e); }
-      }, 100);
+      const result = financialService.receivePayment({
+        customer_id: Number(customer_id),
+        amount: Number(amount_paid),
+        payment_date,
+        payment_method: payment_method || 'Pix',
+        mode: validIds.length === 1 ? 'NOTA_ESPECIFICA' : validIds.length > 1 ? 'LOTE' : 'SALDO_GERAL',
+        credit_id: validIds.length === 1 ? validIds[0] : undefined,
+        selected_credit_ids: validIds.length > 1 ? validIds : undefined,
+        additions: (Number(fine_applied) || 0) + (Number(interest_applied) || 0),
+        discounts: Number(discount_applied) || 0,
+        observation: observation || '',
+        received_by: received_by || req.user?.name || req.user?.username,
+        idempotency_key,
+        operator_user_id: req.user!.id,
+        operator_username: req.user!.username,
+        operator_role: req.user!.role
+      });
 
       res.json({
-        success: true,
-        receipt_number: receiptNumber,
-        settled_notes: settledNotes,
-        amount_paid: payVal
+        ...result,
+        settled_notes: result.receipt?.allocations || [],
+        amount_paid: result.receipt?.amount_received || Number(amount_paid)
       });
     } catch (err: any) {
+      if (err instanceof FinancialValidationError) {
+        return res.status(err.statusCode).json({ error: err.message, code: err.code });
+      }
       console.error("[Batch Payment Error]", err);
       res.status(500).json({ error: err.message });
     }
@@ -4334,26 +4104,55 @@ async function startServer() {
 
         const updateOrig = db.prepare(`
           UPDATE credit 
-          SET status = 'Negociado', agreement_id = ?, collection_status = 'RENEGOCIADO'
-          WHERE id = ? AND user_id = ?
+          SET status = 'Negociado', payment_status = 'CANCELADO', due_status = 'SEM_SALDO',
+              balance_cents = 0, agreement_id = ?, collection_status = 'RENEGOCIADO',
+              cancelled_at = CURRENT_TIMESTAMP, cancel_reason = 'Renegociado em acordo'
+          WHERE id = ?
         `);
+        const origSaleIds = new Set<string>();
         for (const cid of selected_credit_ids) {
-          updateOrig.run(agreementId, cid, req.user!.id);
+          const oldCr = db.prepare("SELECT sale_id FROM credit WHERE id = ?").get(cid) as any;
+          if (oldCr?.sale_id) origSaleIds.add(String(oldCr.sale_id));
+          updateOrig.run(agreementId, cid);
+        }
+        // Mark original sales as renegotiated (Pago/Renegociado) so debt is NOT double-counted!
+        for (const sId of origSaleIds) {
+          db.prepare("UPDATE sales SET payment_status = 'Pago', paid_date = ? WHERE id = ?").run(new Date().toISOString(), sId);
         }
 
         if (downPaymentVal > 0) {
           const recNum = `ENTRADA-${agreementId}-${Math.floor(1000 + Math.random() * 9000)}`;
+          const method = normalizePaymentMethod(req.body.payment_method || 'Pix');
+          const cust = db.prepare("SELECT name FROM customers WHERE id = ?").get(customer_id) as any;
+          const nowIso = new Date().toISOString();
+          const openSession = db.prepare("SELECT id FROM cash_sessions WHERE status = 'Aberto' ORDER BY opened_at DESC LIMIT 1").get() as any;
+          const cashInfo = db.prepare(`
+            INSERT INTO cash_transactions (user_id, session_id, type, amount, description, created_at, payment_method, category, operator_name)
+            VALUES (?, ?, 'Entrada', ?, ?, ?, ?, 'RECEBIMENTO_DIVIDA', ?)
+          `).run(req.user!.id, openSession ? openSession.id : null, downPaymentVal, `Entrada de acordo #${agreementId} - ${cust?.name || 'Cliente'} (${method})`, nowIso, method, req.user?.name || req.user?.username);
+
+          db.prepare(`
+            INSERT INTO financial_payments (
+              receipt_number, user_id, received_by, customer_id, customer_name, payment_date, created_at,
+              payment_method, mode, amount_cents, balance_before_cents, balance_after_cents, observation, status, cash_transaction_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'LOTE', ?, ?, ?, ?, 'ATIVO', ?)
+          `).run(
+            recNum, req.user!.id, req.user?.name || req.user?.username, customer_id, cust?.name || 'Cliente',
+            getTodayYMD(), nowIso, method, toCents(downPaymentVal), toCents(origTotal), toCents(netTotal),
+            `Entrada do acordo #${agreementId}`, Number(cashInfo.lastInsertRowid)
+          );
+
           db.prepare(`
             INSERT INTO credit_payments (
               user_id, customer_id, amount_paid, payment_method, received_by, receipt_number, observation
-            ) VALUES (?, ?, ?, 'Pix', ?, ?, ?)
-          `).run(req.user!.id, customer_id, downPaymentVal, req.user!.username, recNum, `Entrada do acordo #${agreementId}`);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          `).run(req.user!.id, customer_id, downPaymentVal, method, req.user!.username, recNum, `Entrada do acordo #${agreementId}`);
         }
 
         if (netTotal > 0) {
-          const baseInstallment = netTotal / numInstallments;
-          const roundedBase = Math.round(baseInstallment * 100) / 100;
-          const remainder = Number((netTotal - (roundedBase * numInstallments)).toFixed(2));
+          const netCents = toCents(netTotal);
+          const baseCents = Math.floor(netCents / numInstallments);
+          const remCents = netCents - baseCents * numInstallments;
 
           let dueDate = new Date();
           if (first_due_date) {
@@ -4364,18 +4163,23 @@ async function startServer() {
 
           const insertInstallment = db.prepare(`
             INSERT INTO credit (
-              user_id, customer_id, original_value, due_date, status, parcel_number, total_parcels, identifier, agreement_id
-            ) VALUES (?, ?, ?, ?, 'Pendente', ?, ?, ?, ?)
+              user_id, customer_id, original_value, due_date, status, parcel_number, total_parcels, identifier, agreement_id,
+              origin_type, issue_date, original_cents, additions_cents, discounts_cents, paid_cents, balance_cents, payment_status, due_status
+            ) VALUES (?, ?, ?, ?, 'Pendente', ?, ?, ?, ?, 'ACORDO', ?, ?, 0, 0, 0, ?, 'EM_ABERTO', ?)
           `);
 
+          const todayYMD = getTodayYMD();
           for (let i = 1; i <= numInstallments; i++) {
             const isLast = i === numInstallments;
-            const installmentVal = isLast ? Number((roundedBase + remainder).toFixed(2)) : roundedBase;
+            const instCents = isLast ? baseCents + remCents : baseCents;
+            const installmentVal = fromCents(instCents);
             const ident = `ACORDO-${agreementId}-${String(i).padStart(2, '0')}`;
             const dateStr = `${dueDate.getFullYear()}-${String(dueDate.getMonth() + 1).padStart(2, '0')}-${String(dueDate.getDate()).padStart(2, '0')}`;
+            const dueInfo = computeDueStatus(dateStr, instCents, 'EM_ABERTO', todayYMD);
 
             const instInfo = insertInstallment.run(
-              req.user!.id, customer_id, installmentVal, dateStr, i, numInstallments, ident, agreementId
+              req.user!.id, customer_id, installmentVal, dateStr, i, numInstallments, ident, agreementId,
+              todayYMD, instCents, instCents, dueInfo.due_status
             );
 
             createdInstallments.push({
@@ -4843,30 +4647,68 @@ async function startServer() {
         // 1. Generate unique OS ID for sales table
         const osId = `OS-${Date.now()}`;
 
-        // 2. Insert into sales table
+        // 2. Insert into sales table (sanitizing optional fields for better-sqlite3)
+        const safeEntryDate = entry_date || new Date().toISOString();
+        const safeClienteId = cliente_id ? Number(cliente_id) : null;
+        const safeMechId = mechanic_id ? Number(mechanic_id) : null;
+        const safeTotalVal = Number(total_value) || 0;
+        const safeLaborVal = Number(labor_value) || 0;
+        const safePartsVal = Number(parts_value) || 0;
         db.prepare(`
-          INSERT INTO sales (id, user_id, customer_id, customer_name, labor_value, mechanic_id, mechanic_name, total, payment_method, payment_status, type, date, moto_details, service_description, status, whatsapp, motorcycle_km)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(osId, userId, cliente_id, customer_name, labor_value || 0, mechanic_id, mechanic_name, total_value, 'Pix', 'Pendente', 'Oficina', entry_date || new Date().toISOString(), `${motorcycle_details} (${motorcycle_year || ''}) - Placa: ${motorcycle_plate || ''}`, service_requested, 'Aberto', whatsapp, 0);
+          INSERT INTO sales (id, user_id, customer_id, customer_name, labor_value, mechanic_id, mechanic_name, total, payment_method, payment_status, type, date, moto_details, service_description, status, whatsapp, motorcycle_km, charge_type)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(osId, userId, safeClienteId, customer_name || 'Cliente O.S.', safeLaborVal, safeMechId, mechanic_name || null, safeTotalVal, 'Fiado', 'Pendente', 'Oficina', safeEntryDate, `${motorcycle_details || ''} (${motorcycle_year || ''}) - Placa: ${motorcycle_plate || ''}`, service_requested || '', 'Aberto', whatsapp || '', 0, 'credito_30_dias');
 
         // 3. Insert sale_items and update stock
         const insertSaleItem = db.prepare("INSERT INTO sale_items (sale_id, product_id, description, quantity, price, type) VALUES (?, ?, ?, ?, ?, ?)");
         const updateStock = db.prepare("UPDATE products SET stock = stock - ? WHERE id = ?");
         if (Array.isArray(items)) {
           for (const item of items) {
-            insertSaleItem.run(osId, item.product_id, item.description, item.quantity, item.price || item.unit_value, 'Peça');
+            insertSaleItem.run(osId, item.product_id || null, item.description || '', Number(item.quantity) || 1, Number(item.price || item.unit_value) || 0, 'Peça');
             if (item.product_id) {
-              updateStock.run(item.quantity, item.product_id);
+              updateStock.run(Number(item.quantity) || 1, item.product_id);
             }
           }
         }
 
-        // 4. Insert into servicos_oficina (CRM table)
+        // 4. Ensure customer exists in CRM `clientes` table (avoids FK constraint failure when customer only exists in `customers`)
+        if (safeClienteId) {
+          const existsInClientes = db.prepare("SELECT id FROM clientes WHERE id = ?").get(safeClienteId);
+          if (!existsInClientes) {
+            const custRow = db.prepare("SELECT id, user_id, name, whatsapp, cpf, city, address FROM customers WHERE id = ?").get(safeClienteId) as any;
+            if (custRow) {
+              db.prepare(`
+                INSERT OR IGNORE INTO clientes (id, user_id, nome, telefone, cpf_cnpj, cidade, endereco, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'Ativo')
+              `).run(custRow.id, custRow.user_id || userId, custRow.name || customer_name || 'Cliente', custRow.whatsapp || whatsapp || '', custRow.cpf || null, custRow.city || null, custRow.address || null);
+            }
+          }
+        }
+
+        // Insert into servicos_oficina (CRM table) WITH linked sale_id (prevents Sale+OS double debt!)
         const svInfo = db.prepare(`
-          INSERT INTO servicos_oficina (user_id, cliente_id, customer_name, whatsapp, motorcycle_details, motorcycle_year, motorcycle_plate, service_requested, mechanic_id, mechanic_name, status, entry_date, delivery_forecast, labor_value, parts_value, total_value, observacoes)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(userId, cliente_id, customer_name, whatsapp, motorcycle_details, motorcycle_year, motorcycle_plate, service_requested, mechanic_id, mechanic_name, status || 'Aguardando avaliação', entry_date, delivery_forecast, labor_value || 0, parts_value || 0, total_value, observacoes);
-        const servicoId = svInfo.lastInsertRowid;
+          INSERT INTO servicos_oficina (user_id, cliente_id, customer_name, whatsapp, motorcycle_details, motorcycle_year, motorcycle_plate, service_requested, mechanic_id, mechanic_name, status, entry_date, delivery_forecast, labor_value, parts_value, total_value, observacoes, sale_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(userId, safeClienteId, customer_name || 'Cliente O.S.', whatsapp || '', motorcycle_details || null, motorcycle_year || null, motorcycle_plate || null, service_requested || '', safeMechId, mechanic_name || null, status || 'Aguardando avaliação', safeEntryDate, delivery_forecast || null, safeLaborVal, safePartsVal, safeTotalVal, observacoes || null, osId);
+        const servicoId = Number(svInfo.lastInsertRowid);
+
+        // 4.5 Sync unified receivable (single credit linked to both sale_id and os_id)
+        if (safeClienteId && safeTotalVal > 0) {
+          financialService.syncCreditOnSaleWrite({
+            saleId: osId,
+            userId,
+            customerId: safeClienteId,
+            total: safeTotalVal,
+            paidTotal: 0,
+            paymentMethod: 'Fiado',
+            paymentStatus: 'Pendente',
+            chargeType: 'credito_30_dias',
+            dueDate: delivery_forecast || null,
+            issueDate: safeEntryDate,
+            saleType: 'Oficina',
+            osId: servicoId
+          });
+        }
 
         // 5. Insert into servico_pecas
         const insertPeca = db.prepare(`
@@ -5935,7 +5777,9 @@ ${promptText}`,
       }, 0);
       const buyCount = sales.length;
       const ticketMedio = buyCount > 0 ? totalSpent / buyCount : 0;
-      const valorEmAberto = credits.filter((c: any) => c.status === 'Atrasado' || c.status === 'Aberto').reduce((sum, c) => sum + (c.original_value || 0), 0);
+      const debtMap = financialService.getCustomerDebtMap();
+      const debtInfo = debtMap.get(Number(clienteId));
+      const valorEmAberto = debtInfo ? debtInfo.debt_balance : 0;
       const limiteUtilizado = valorEmAberto;
       const ultimaCompraDate = sales.length > 0 ? sales[0].date : null;
       const ultimaVisitaDate = sales.length > 0 ? sales[0].date : (atendimentos.length > 0 ? atendimentos[0].last_contact : null);
@@ -6004,7 +5848,9 @@ ${promptText}`,
       const totalOficina = sales.filter(s => s.type === 'Oficina').reduce((sum, s) => sum + (s.total || 0), 0);
       const buyCount = sales.length;
       const ticketMedio = buyCount > 0 ? totalSpent / buyCount : 0;
-      const valorEmAberto = credits.filter((c: any) => c.status === 'Atrasado' || c.status === 'Aberto').reduce((sum, c) => sum + (c.original_value || 0), 0);
+      const debtMap = financialService.getCustomerDebtMap();
+      const debtInfo = debtMap.get(Number(clienteId));
+      const valorEmAberto = debtInfo ? debtInfo.debt_balance : 0;
       const ultimaVisitaDate = sales.length > 0 ? sales[0].date : (atendimentos.length > 0 ? (atendimentos[0] as any).last_contact : null);
 
       const c360 = {
@@ -6076,7 +5922,9 @@ ${promptText}`,
       const totalOficina = sales.filter(s => s.type === 'Oficina').reduce((sum, s) => sum + (s.total || 0), 0);
       const buyCount = sales.length;
       const ticketMedio = buyCount > 0 ? totalSpent / buyCount : 0;
-      const valorEmAberto = credits.filter((c: any) => c.status === 'Atrasado' || c.status === 'Aberto').reduce((sum, c) => sum + (c.original_value || 0), 0);
+      const debtMap = financialService.getCustomerDebtMap();
+      const debtInfo = debtMap.get(Number(clienteId));
+      const valorEmAberto = debtInfo ? debtInfo.debt_balance : 0;
       const ultimaVisitaDate = sales.length > 0 ? sales[0].date : (atendimentos.length > 0 ? (atendimentos[0] as any).last_contact : null);
 
       const c360 = {
@@ -6888,10 +6736,16 @@ ${promptText}`,
     }
   });
 
-  // Accounts Payable (Contas a Pagar)
+  // Accounts Payable (Contas a Pagar) — exclui canceladas por padrão e integra saída ao Fluxo de Caixa ao quitar
   app.get("/api/accounts_payable", authenticateToken, (req, res) => {
     try {
-      const data = db.prepare("SELECT * FROM accounts_payable WHERE user_id = ? ORDER BY due_date ASC").all(req.user!.id);
+      const includeCancelled = req.query.includeCancelled === 'true';
+      const userRole = (req.user?.role || '').toUpperCase();
+      const isAdminOrGerente = userRole === 'ADMIN' || userRole === 'GERENTE';
+      const sql = includeCancelled
+        ? "SELECT * FROM accounts_payable WHERE (user_id = ? OR ? = 1) ORDER BY due_date ASC"
+        : "SELECT * FROM accounts_payable WHERE (user_id = ? OR ? = 1) AND cancelled_at IS NULL AND (status IS NULL OR status != 'Cancelado') ORDER BY due_date ASC";
+      const data = db.prepare(sql).all(req.user!.id, isAdminOrGerente ? 1 : 0);
       res.json(data);
     } catch (err: any) {
       res.status(500).json({ error: "Erro ao carregar contas a pagar: " + err.message });
@@ -6913,12 +6767,35 @@ ${promptText}`,
 
   app.put("/api/accounts_payable/:id", authenticateToken, (req, res) => {
     try {
-      const { fornecedor, valor, due_date, linha_digitavel, codigo_pix, status, paid_date } = req.body;
+      const { fornecedor, valor, due_date, linha_digitavel, codigo_pix, status, paid_date, payment_method } = req.body;
+      const existing = db.prepare("SELECT * FROM accounts_payable WHERE id = ?").get(req.params.id) as any;
       db.prepare(`
         UPDATE accounts_payable 
         SET fornecedor = ?, valor = ?, due_date = ?, linha_digitavel = ?, codigo_pix = ?, status = ?, paid_date = ?
-        WHERE id = ? AND user_id = ?
-      `).run(fornecedor, valor, due_date, linha_digitavel, codigo_pix, status, paid_date, req.params.id, req.user!.id);
+        WHERE id = ?
+      `).run(fornecedor, valor, due_date, linha_digitavel, codigo_pix, status, paid_date, req.params.id);
+
+      // Integração automática com Fluxo de Caixa ao quitar conta a pagar (evita duplicação via payable_id)
+      if (status === 'Pago' && existing && existing.status !== 'Pago' && Number(valor) > 0) {
+        const alreadyLinked = db.prepare("SELECT id FROM cash_transactions WHERE payable_id = ? AND category = 'CONTA_A_PAGAR'").get(req.params.id);
+        if (!alreadyLinked) {
+          const openSession = db.prepare("SELECT id FROM cash_sessions WHERE status = 'Aberto' ORDER BY opened_at DESC LIMIT 1").get() as any;
+          const normMethod = normalizePaymentMethod(payment_method || (codigo_pix ? 'Pix' : 'Dinheiro'));
+          db.prepare(`
+            INSERT INTO cash_transactions (user_id, session_id, type, amount, description, created_at, payment_method, category, payable_id, operator_name)
+            VALUES (?, ?, 'Saída', ?, ?, ?, ?, 'CONTA_A_PAGAR', ?, ?)
+          `).run(
+            req.user!.id,
+            openSession ? openSession.id : null,
+            Number(valor),
+            `Pagamento Fornecedor: ${fornecedor}`,
+            paid_date || new Date().toISOString(),
+            normMethod,
+            Number(req.params.id),
+            req.user?.name || req.user?.username || 'Operador'
+          );
+        }
+      }
       res.json({ success: true });
     } catch (err: any) {
       res.status(500).json({ error: "Erro ao atualizar conta a pagar: " + err.message });
@@ -7320,19 +7197,23 @@ ${promptText}`,
 
   app.post("/api/cash_transactions", authenticateToken, (req, res) => {
     try {
-      const { id, session_id, type, amount, description, date } = req.body;
+      const { id, session_id, type, amount, description, date, payment_method, category } = req.body;
+      const normType = (type === 'Suprimento' || type === 'Entrada') ? 'Entrada' : 'Saída';
+      const normCategory = category || (type === 'Suprimento' ? 'SUPRIMENTO' : type === 'Sangria' ? 'SANGRIA' : 'MOVIMENTACAO');
+      const normMethod = normalizePaymentMethod(payment_method || 'Dinheiro');
+      const operatorName = req.user?.name || req.user?.username || 'Operador';
       const numId = parseInt(id, 10);
       let result;
       if (!isNaN(numId) && numId > 0 && String(numId) === String(id)) {
         result = db.prepare(`
-          INSERT INTO cash_transactions (id, user_id, session_id, type, amount, description, created_at) 
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-        `).run(numId, req.user!.id, session_id || null, type, parseFloat(amount) || 0, description || '', date || new Date().toISOString());
+          INSERT INTO cash_transactions (id, user_id, session_id, type, amount, description, created_at, payment_method, category, operator_name) 
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(numId, req.user!.id, session_id || null, normType, parseFloat(amount) || 0, description || '', date || new Date().toISOString(), normMethod, normCategory, operatorName);
       } else {
         result = db.prepare(`
-          INSERT INTO cash_transactions (user_id, session_id, type, amount, description, created_at) 
-          VALUES (?, ?, ?, ?, ?, ?)
-        `).run(req.user!.id, session_id || null, type, parseFloat(amount) || 0, description || '', date || new Date().toISOString());
+          INSERT INTO cash_transactions (user_id, session_id, type, amount, description, created_at, payment_method, category, operator_name) 
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(req.user!.id, session_id || null, normType, parseFloat(amount) || 0, description || '', date || new Date().toISOString(), normMethod, normCategory, operatorName);
       }
       res.json({ success: true, id: result.lastInsertRowid });
     } catch (err: any) {
@@ -7440,62 +7321,22 @@ ${promptText}`,
     });
   });
 
-  // FASE 9: Motor de Automação de Cobrança e Revisão Geral de Clientes (Idempotente)
+  // FASE 9: Motor de Automação de Cobrança e Revisão Geral de Clientes (FONTE ÚNICA DE VERDADE — Idempotente)
   const runCreditAutomationEngine = () => {
     try {
-      console.log("[Credit Engine] Rodando revisão completa de crédito e bloqueio de clientes...");
-      
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
+      console.log("[Credit Engine] Rodando revisão completa de crédito e bloqueio de clientes (Fonte Única)...");
+      const todayYMD = getTodayYMD();
 
-      // 1. Sincroniza tabela credit com tabela sales
-      try {
-        db.exec("UPDATE credit SET status = 'Pago' WHERE sale_id IN (SELECT id FROM sales WHERE payment_status = 'Pago') AND status != 'Pago'");
-        db.exec("DELETE FROM credit WHERE sale_id IS NOT NULL AND sale_id NOT IN (SELECT id FROM sales)");
-        db.exec("DELETE FROM credit WHERE sale_id IN (SELECT id FROM sales WHERE payment_method != 'Fiado' AND charge_type != 'credito_30_dias' AND payment_status != 'Pendente')");
-        
-        // Cria credit faltante para vendas Pendentes
-        const missingSales = db.prepare(`
-          SELECT * FROM sales 
-          WHERE payment_status = 'Pendente' 
-            AND (payment_method = 'Fiado' OR charge_type = 'credito_30_dias')
-            AND id NOT IN (SELECT sale_id FROM credit WHERE sale_id IS NOT NULL)
-        `).all() as any[];
-
-        if (missingSales.length > 0) {
-          const insertCredit = db.prepare("INSERT INTO credit (user_id, customer_id, original_value, due_date, status, sale_id, parcel_number, total_parcels, identifier) VALUES (?, ?, ?, ?, 'Pendente', ?, 1, 1, ?)");
-          for (const s of missingSales) {
-            if (!s.customer_id || !s.due_date) continue;
-            const bal = (s.total || 0) - (s.paid_total || 0);
-            if (bal > 0.01) {
-              const ident = `VENDA-${String(s.id).substring(0, 8).toUpperCase()}-01`;
-              insertCredit.run(s.user_id, s.customer_id, bal, s.due_date, s.id, ident);
-            }
-          }
-        }
-      } catch (syncErr) {
-        console.error("[Credit Engine] Erro na sincronização credit x sales:", syncErr);
-      }
-
-      // 2. Busca todos os clientes cadastrados
-      const allCustomers = db.prepare("SELECT id, name, user_id, credit_status, credit_block_reason FROM customers").all() as any[];
-      
-      // Busca todas as vendas pendentes
-      const allPendingSales = db.prepare(`
-        SELECT id, user_id, customer_id, due_date, total, paid_total, payment_status, payment_method, charge_type 
-        FROM sales 
-        WHERE payment_status = 'Pendente'
+      // 1. Busca todos os clientes cadastrados COM colunas manual_unblocked e blocked_for_sales
+      const allCustomers = db.prepare(`
+        SELECT id, name, user_id, credit_status, credit_block_reason, manual_unblocked, blocked_for_sales
+        FROM customers
       `).all() as any[];
 
-      // Busca créditos pendentes
-      const allPendingCredits = db.prepare(`
-        SELECT id, user_id, customer_id, due_date, original_value, paid_value, status, sale_id 
-        FROM credit 
-        WHERE status IN ('Aberto', 'Pendente')
-      `).all() as any[];
+      const debtMap = financialService.getCustomerDebtMap();
 
-      const updateBlockStmt = db.prepare("UPDATE customers SET credit_status = 'BLOQUEADO_AUTOMATICAMENTE', credit_block_reason = ? WHERE id = ?");
-      const updateUnblockStmt = db.prepare("UPDATE customers SET credit_status = 'LIBERADO', credit_block_reason = NULL, credit_blocked_at = NULL, credit_blocked_by = NULL WHERE id = ?");
+      const updateBlockStmt = db.prepare("UPDATE customers SET credit_status = 'BLOQUEADO_AUTOMATICAMENTE', blocked_for_sales = 1, credit_block_reason = ?, credit_blocked_at = CURRENT_TIMESTAMP WHERE id = ?");
+      const updateUnblockStmt = db.prepare("UPDATE customers SET credit_status = 'LIBERADO', blocked_for_sales = 0, credit_block_reason = NULL, credit_blocked_at = NULL, credit_blocked_by = NULL WHERE id = ?");
       const historyStmt = db.prepare("INSERT INTO collection_history (user_id, customer_id, action_type, message) VALUES (?, ?, ?, ?)");
 
       let blockedCount = 0;
@@ -7503,68 +7344,38 @@ ${promptText}`,
 
       db.transaction(() => {
         for (const cust of allCustomers) {
-          // Coleta todos os débitos pendentes deste cliente
-          const custSales = allPendingSales.filter(s => s.customer_id === cust.id && ((s.total || 0) - (s.paid_total || 0) > 0.01));
-          const custCredits = allPendingCredits.filter(c => c.customer_id === cust.id && ((c.original_value || 0) - (c.paid_value || 0) > 0.01));
-
-          let maxOverdueDays = 0;
-          let oldestDueDateStr: string | null = null;
-
-          // Checa datas de vencimento nas vendas
-          for (const s of custSales) {
-            const dueDate = parseDueDateToDate(s.due_date);
-            if (dueDate) {
-              dueDate.setHours(0, 0, 0, 0);
-              const diffDays = Math.floor((today.getTime() - dueDate.getTime()) / (1000 * 60 * 60 * 24));
-              if (diffDays > maxOverdueDays) {
-                maxOverdueDays = diffDays;
-                oldestDueDateStr = s.due_date;
-              }
-            }
+          // Respeita rigorosamente decisões manuais de bloqueio ou desbloqueio
+          if (
+            cust.manual_unblocked === 1 ||
+            cust.credit_status === 'DESBLOQUEADO' ||
+            cust.credit_status === 'LIBERADO_MANUAL' ||
+            cust.credit_status === 'BLOQUEADO' ||
+            cust.credit_status === 'BLOQUEADO_MANUAL'
+          ) {
+            continue;
           }
 
-          // Checa datas de vencimento nos créditos (que não sejam duplicados da venda já checada)
-          for (const c of custCredits) {
-            if (c.sale_id && custSales.some(s => s.id === c.sale_id)) continue;
-            const dueDate = parseDueDateToDate(c.due_date);
-            if (dueDate) {
-              dueDate.setHours(0, 0, 0, 0);
-              const diffDays = Math.floor((today.getTime() - dueDate.getTime()) / (1000 * 60 * 60 * 24));
-              if (diffDays > maxOverdueDays) {
-                maxOverdueDays = diffDays;
-                oldestDueDateStr = c.due_date;
-              }
-            }
-          }
+          const debt = debtMap.get(Number(cust.id));
+          const maxOverdueDays = debt ? debt.max_overdue_days : 0;
 
-          // Se o cliente foi DESBLOQUEADO manualmente ou BLOQUEADO manualmente pelo admin, NUNCA alterar o status dele no motor de crédito!
-          if (cust.manual_unblocked === 1 || cust.credit_status === 'DESBLOQUEADO' || cust.credit_status === 'LIBERADO_MANUAL' || cust.credit_status === 'BLOQUEADO' || cust.credit_status === 'BLOQUEADO_MANUAL' || cust.blocked_for_sales === 1) {
-            continue; // Respeita rigorosamente a decisão expressa do usuário
-          }
-
-          // REGRA ESTRITA: Bloqueio a partir do 31º dia de atraso (dívida vencida há mais de 30 dias: > 30)
           if (maxOverdueDays > 30) {
             if (cust.credit_status !== 'BLOQUEADO_AUTOMATICAMENTE') {
-              const reason = `Débito com ${maxOverdueDays} dias de atraso (vencimento: ${oldestDueDateStr || 'superior a 30 dias'}).`;
+              const reason = `Débito com ${maxOverdueDays} dias de atraso (referência: ${todayYMD}).`;
               updateBlockStmt.run(reason, cust.id);
-              historyStmt.run(cust.user_id, cust.id, 'Bloqueio Automático', `Sistema: Cliente bloqueado automaticamente por possuir dívida vencida há ${maxOverdueDays} dias.`);
-              console.log(`[Credit Engine] Bloqueado (+30d): ${cust.name} (ID: ${cust.id}, Atraso: ${maxOverdueDays} dias)`);
+              historyStmt.run(cust.user_id || 1, cust.id, 'Bloqueio Automático', `Sistema: Cliente bloqueado automaticamente por possuir dívida vencida há ${maxOverdueDays} dias.`);
               blockedCount++;
             }
           } else {
-            // Cliente NÃO possui débitos superiores a 30 dias (atraso <= 30 ou sem débitos)
-            // Se estava bloqueado (automático ou antigo), DESBLOQUEIA IMEDIATAMENTE!
-            if (cust.credit_status && cust.credit_status.includes('BLOQUEADO')) {
+            if (cust.credit_status && (cust.credit_status === 'BLOQUEADO_AUTOMATICAMENTE' || cust.credit_status === 'BLOQUEADO_AUTOMATICO')) {
               updateUnblockStmt.run(cust.id);
-              historyStmt.run(cust.user_id, cust.id, 'Liberação Automática', `Sistema: Cliente liberado automaticamente (sem débitos com mais de 30 dias de atraso). Maior atraso atual: ${maxOverdueDays} dias.`);
-              console.log(`[Credit Engine] Desbloqueado / Liberado: ${cust.name} (ID: ${cust.id}, Maior atraso: ${maxOverdueDays} dias <= 30 dias)`);
+              historyStmt.run(cust.user_id || 1, cust.id, 'Liberação Automática', `Sistema: Cliente liberado automaticamente (sem débitos com mais de 30 dias de atraso).`);
               unblockedCount++;
             }
           }
         }
       })();
 
-      console.log(`[Credit Engine] Revisão de todos os clientes concluída. Clientes desbloqueados: ${unblockedCount} | Clientes bloqueados (+30d): ${blockedCount}`);
+      console.log(`[Credit Engine] Revisão concluída. Desbloqueados: ${unblockedCount} | Bloqueados (+30d): ${blockedCount}`);
     } catch (err) {
       console.error("[Credit Engine] Erro na automação de crédito:", err);
     }
