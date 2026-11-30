@@ -18,6 +18,14 @@ import {
   PAYMENT_STATUS_LABEL,
   DUE_STATUS_LABEL
 } from './types';
+import {
+  CARD_BRANDS,
+  CARD_CHANNELS,
+  CardBrand,
+  CardChannel,
+  PublicFeeTableDTO,
+  simulateLocallyFromTable
+} from '../fees/types';
 
 interface ReceivePaymentModalProps {
   isOpen: boolean;
@@ -189,6 +197,36 @@ export const ReceivePaymentModal: React.FC<ReceivePaymentModalProps> = ({
     return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
   }, [amountInput]);
 
+  // InfinitePay Card Fee integration for debt receipts
+  const [feeTable, setFeeTable] = useState<PublicFeeTableDTO | null>(null);
+  const [cardChannel, setCardChannel] = useState<CardChannel>('POS');
+  const [cardBrand, setCardBrand] = useState<CardBrand>('Visa');
+  const [cardInstallments, setCardInstallments] = useState(1);
+  const [cardPassThrough, setCardPassThrough] = useState(true);
+
+  useEffect(() => {
+    if (!isOpen || feeTable) return;
+    fetch('/api/public/fees/table')
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => { if (d) setFeeTable(d); })
+      .catch(() => {});
+  }, [isOpen, feeTable]);
+
+  const isCardPayment = paymentMethod === 'Cartão de Débito' || paymentMethod === 'Cartão de Crédito';
+  const cardSim = useMemo(() => {
+    if (!isCardPayment || parsedAmount <= 0) return null;
+    const modality = paymentMethod === 'Cartão de Débito' ? 'DEBITO' : 'CREDITO';
+    return simulateLocallyFromTable(
+      feeTable,
+      parsedAmount,
+      cardChannel,
+      cardBrand,
+      modality,
+      modality === 'DEBITO' ? 1 : cardInstallments,
+      cardPassThrough
+    );
+  }, [isCardPayment, feeTable, parsedAmount, paymentMethod, cardChannel, cardBrand, cardInstallments, cardPassThrough]);
+
   const maxAllowedAmount = useMemo(() => {
     if (!selectedCustomer) return 0;
     if (mode === 'NOTA_ESPECIFICA') {
@@ -272,6 +310,10 @@ export const ReceivePaymentModal: React.FC<ReceivePaymentModalProps> = ({
       setErrorMsg(livePreview?.error || 'Verifique o valor informado.');
       return;
     }
+    if (isCardPayment && cardSim && !cardSim.available) {
+      setErrorMsg(cardSim.unavailable_reason || 'Modalidade de cartão indisponível.');
+      return;
+    }
 
     submittingLockRef.current = true;
     setIsSubmitting(true);
@@ -295,7 +337,14 @@ export const ReceivePaymentModal: React.FC<ReceivePaymentModalProps> = ({
           credit_id: mode === 'NOTA_ESPECIFICA' ? selectedCreditId : undefined,
           observation,
           received_by: receivedBy,
-          idempotency_key: idempotencyKeyRef.current
+          idempotency_key: idempotencyKeyRef.current,
+          card_fee: isCardPayment ? {
+            channel: cardChannel,
+            brand: cardBrand,
+            modality: paymentMethod === 'Cartão de Débito' ? 'DEBITO' : 'CREDITO',
+            installments: paymentMethod === 'Cartão de Débito' ? 1 : cardInstallments,
+            pass_through: cardPassThrough
+          } : undefined
         })
       });
 
@@ -611,6 +660,74 @@ export const ReceivePaymentModal: React.FC<ReceivePaymentModalProps> = ({
                     </button>
                   ))}
                 </div>
+
+                {isCardPayment && (
+                  <div className="mt-3 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2.5 text-xs">
+                    <div className="font-bold text-slate-700 dark:text-slate-200 flex items-center justify-between">
+                      <span>InfinitePay — Taxa aplicada somente sobre o valor no cartão</span>
+                      {cardSim?.available && (
+                        <span className="text-emerald-600 dark:text-emerald-400">
+                          Taxa: {cardSim.rate_percent?.toFixed(2).replace('.', ',')}%
+                        </span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {CARD_CHANNELS.map(ch => (
+                        <button
+                          key={ch.id}
+                          type="button"
+                          onClick={() => setCardChannel(ch.id)}
+                          className={`py-1.5 px-2 rounded-lg border font-bold ${cardChannel === ch.id ? 'bg-red-600 border-red-600 text-white' : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700'}`}
+                        >
+                          {ch.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {CARD_BRANDS.map(b => (
+                        <button
+                          key={b.id}
+                          type="button"
+                          onClick={() => setCardBrand(b.id)}
+                          className={`py-1 px-2.5 rounded-lg border font-bold ${cardBrand === b.id ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 border-slate-900 dark:border-white' : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700'}`}
+                        >
+                          {b.label}
+                        </button>
+                      ))}
+                    </div>
+                    {paymentMethod === 'Cartão de Crédito' && (
+                      <select
+                        value={cardInstallments}
+                        onChange={e => setCardInstallments(Number(e.target.value))}
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      >
+                        {Array.from({ length: feeTable?.max_installments || 12 }, (_, i) => i + 1).map(n => (
+                          <option key={n} value={n}>{n}x</option>
+                        ))}
+                      </select>
+                    )}
+                    {cardSim && (
+                      cardSim.available ? (
+                        <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-200 dark:border-slate-700">
+                          <div>
+                            <div className="text-[10px] text-slate-500">Abate da dívida</div>
+                            <div className="font-black text-emerald-600 dark:text-emerald-400">{formatMoneyBRL(cardSim.net_target)}</div>
+                          </div>
+                          <div>
+                            <div className="text-[10px] text-slate-500">Acréscimo cartão</div>
+                            <div className="font-bold text-amber-600 dark:text-amber-400">+ {formatMoneyBRL(cardSim.surcharge_amount)}</div>
+                          </div>
+                          <div>
+                            <div className="text-[10px] text-slate-500">Passar na máquina</div>
+                            <div className="font-black text-slate-900 dark:text-white">{formatMoneyBRL(cardSim.gross_total)}</div>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="text-amber-600 dark:text-amber-400 font-bold">{cardSim.unavailable_reason}</div>
+                      )
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Observation */}

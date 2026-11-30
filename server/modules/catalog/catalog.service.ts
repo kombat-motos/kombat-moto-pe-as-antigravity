@@ -2,6 +2,8 @@
 // Kombat Shop 3.0 — Public & Admin Catalog Engine (Zero private data leakage!)
 
 import Database from "better-sqlite3";
+import { FeesService } from "../fees/fees.service.js";
+import { CardBrand, CardChannel, CardModality } from "../fees/fees.types.js";
 import { slugifyProduct } from "./catalog.migration.js";
 
 export const CANONICAL_CATEGORIES = [
@@ -713,7 +715,34 @@ export class CatalogService {
       }
     }
 
-    const total = Number(Math.max(0, subtotal - discount + deliveryFee).toFixed(2));
+    const baseTotal = Number(Math.max(0, subtotal - discount + deliveryFee).toFixed(2));
+    let total = baseTotal;
+    let cardFeeSummary: any = null;
+    const isCardPayment = paymentMethod === 'Cartão de Crédito' || paymentMethod === 'Cartão de Débito';
+    if (isCardPayment && baseTotal > 0) {
+      const feesSvc = new FeesService(this.db);
+      const modality: CardModality = paymentMethod === 'Cartão de Débito' ? 'DEBITO' : 'CREDITO';
+      const defaultChannel: CardChannel = deliveryMethod === 'RETIRADA' ? 'POS' : 'LINK';
+      const channel: CardChannel = (body.card_channel || defaultChannel) as CardChannel;
+      const brand: CardBrand = (body.card_brand || 'Visa') as CardBrand;
+      const installments = modality === 'DEBITO' ? 1 : Math.max(1, Math.min(12, Number(body.installments) || 1));
+
+      cardFeeSummary = feesSvc.simulate({
+        net_amount: baseTotal,
+        channel,
+        brand,
+        modality,
+        installments,
+        pass_through: true
+      });
+
+      if (!cardFeeSummary.available) {
+        throw new Error(cardFeeSummary.unavailable_reason || 'Modalidade de cartão indisponível.');
+      }
+
+      total = cardFeeSummary.gross_total;
+    }
+
     const seqRow = this.db.prepare("SELECT COUNT(*) as c FROM catalog_orders").get() as any;
     const orderNumber = `#${String((seqRow?.c || 0) + 1).padStart(6, '0')}`;
 
@@ -759,8 +788,8 @@ export class CatalogService {
 
     const paymentLine = paymentMethod === 'Dinheiro' && body.change_for
       ? `Dinheiro (Troco para ${fmt(Number(body.change_for))})`
-      : paymentMethod === 'Cartão de Crédito' && Number(body.installments) > 1
-        ? `Cartão de Crédito (${body.installments}x)`
+      : cardFeeSummary
+        ? `${paymentMethod} — ${cardFeeSummary.operator_name} (${cardFeeSummary.channel_label})\n🏷️ Bandeira: ${cardFeeSummary.brand}\n📊 Parcelamento: ${cardFeeSummary.modality === 'DEBITO' ? 'Débito à vista' : cardFeeSummary.installment_summary}\n➕ Acréscimo do cartão: ${fmt(cardFeeSummary.surcharge_amount)}`
         : paymentMethod;
 
     const whatsappMessage = [
@@ -776,9 +805,11 @@ export class CatalogService {
       '',
       '*RESUMO DO PEDIDO*',
       `Subtotal: ${fmt(subtotal)}`,
-      `Desconto: ${fmt(discount)}`,
+      discount > 0 ? `Desconto: ${fmt(discount)}` : '',
       `Entrega: ${deliveryFeePending ? 'A combinar' : fmt(deliveryFee)}`,
-      `Total: ${fmt(total)}`,
+      cardFeeSummary ? `Acréscimo cartão (${cardFeeSummary.brand}): ${fmt(cardFeeSummary.surcharge_amount)}` : '',
+      `*Total final: ${fmt(total)}*`,
+      cardFeeSummary && cardFeeSummary.modality === 'CREDITO' ? `Parcelas: ${cardFeeSummary.installment_summary}` : '',
       '',
       `📦 Recebimento: ${deliveryLine}`,
       `💳 Pagamento: ${paymentLine}`,
@@ -798,6 +829,8 @@ export class CatalogService {
       discount,
       delivery_fee: deliveryFee,
       delivery_fee_pending: !!deliveryFeePending,
+      card_surcharge: cardFeeSummary ? cardFeeSummary.surcharge_amount : 0,
+      card_fee_summary: cardFeeSummary,
       total,
       items: validatedItems,
       whatsapp_message: whatsappMessage,

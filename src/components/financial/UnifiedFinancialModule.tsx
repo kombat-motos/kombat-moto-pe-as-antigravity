@@ -35,6 +35,7 @@ import { HistoricoCobrancaModal } from '../cobranca/HistoricoCobrancaModal';
 import { ConfiguracoesCobrancaModal } from '../cobranca/ConfiguracoesCobrancaModal';
 import { generateConsolidatedPDF } from '../cobranca/CobrancaPDFGenerator';
 import { CustomerDebtGroup as LegacyDebtGroup, CollectionSettingsV4 } from '../cobranca/types';
+import { FeesAndPaymentsTab } from '../fees/FeesAndPaymentsTab';
 import Modal from '../Modal';
 
 export type FinancialSubTab =
@@ -44,7 +45,8 @@ export type FinancialSubTab =
   | 'cobrancas'
   | 'historico'
   | 'caixa'
-  | 'relatorios';
+  | 'relatorios'
+  | 'taxas';
 
 export interface UnifiedFinancialModuleProps {
   sales?: any[];
@@ -693,7 +695,8 @@ export const UnifiedFinancialModule: React.FC<UnifiedFinancialModuleProps> = ({
     { id: 'cobrancas', label: 'Central de cobranças', icon: <MessageCircle size={16} />, badge: overview?.overdue_customers_count || 0 },
     { id: 'historico', label: 'Histórico de recebimentos', icon: <Receipt size={16} /> },
     { id: 'caixa', label: 'Fluxo de caixa', icon: <Wallet size={16} /> },
-    { id: 'relatorios', label: 'Relatórios financeiros', icon: <FileSpreadsheet size={16} /> }
+    { id: 'relatorios', label: 'Relatórios financeiros', icon: <FileSpreadsheet size={16} /> },
+    { id: 'taxas', label: 'Taxas e pagamentos', icon: <CreditCard size={16} /> }
   ];
 
   const pixKey = collectionSettings?.pix_key || companyData?.cnpj || companyData?.telefone || '12.802.931/0001-92';
@@ -1927,6 +1930,10 @@ export const UnifiedFinancialModule: React.FC<UnifiedFinancialModuleProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {activeTab === 'taxas' && (
+        <FeesAndPaymentsTab currentUser={currentUser} />
       )}
 
       {/* ================================================================= */}

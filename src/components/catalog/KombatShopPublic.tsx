@@ -22,6 +22,15 @@ import {
 import { ShareProductModal } from './ShareProductModal';
 import { PromoAdGeneratorModal } from './PromoAdGeneratorModal';
 import { OzzyCatalogAssistant } from './OzzyCatalogAssistant';
+import { CardInstallmentSimulatorModal } from '../fees/CardInstallmentSimulatorModal';
+import {
+  CARD_BRANDS,
+  CARD_CHANNELS,
+  CardBrand,
+  CardChannel,
+  PublicFeeTableDTO,
+  simulateLocallyFromTable
+} from '../fees/types';
 
 const DEFAULT_SETTINGS: CatalogSettings = {
   store_name: 'KOMBAT MOTO PEÇAS',
@@ -128,6 +137,8 @@ export const KombatShopPublic: React.FC<KombatShopPublicProps> = ({ initialSlug 
     customer_phone: '',
     delivery_method: 'RETIRADA' as 'RETIRADA' | 'ENTREGA',
     payment_method: 'Pix' as 'Pix' | 'Dinheiro' | 'Cartão de Débito' | 'Cartão de Crédito',
+    card_channel: 'POS' as CardChannel,
+    card_brand: 'Visa' as CardBrand,
     change_for: '',
     installments: 1,
     observation: '',
@@ -141,10 +152,22 @@ export const KombatShopPublic: React.FC<KombatShopPublicProps> = ({ initialSlug 
     reference: ''
   });
 
-  // Modals: Share & Ad Generator
+  // Modals: Share & Ad Generator & Card Installment Simulator
   const [shareProduct, setShareProduct] = useState<PublicProduct | null>(null);
   const [adProduct, setAdProduct] = useState<PublicProduct | null>(null);
   const [copiedId, setCopiedId] = useState<number | null>(null);
+  const [feeTable, setFeeTable] = useState<PublicFeeTableDTO | null>(null);
+  const [simModalState, setSimModalState] = useState<{ open: boolean; amount: number; productName?: string }>({
+    open: false,
+    amount: 0
+  });
+
+  useEffect(() => {
+    fetch('/api/public/fees/table')
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => { if (data) setFeeTable(data); })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     localStorage.setItem('kombat_shop_cart', JSON.stringify(cart));
@@ -325,9 +348,31 @@ export const KombatShopPublic: React.FC<KombatShopPublicProps> = ({ initialSlug 
 
   const cartTotal = Math.max(0, Number((cartSubtotal - cartPixDiscount + deliveryFeeInfo.fee).toFixed(2)));
 
+  const checkoutCardSim = useMemo(() => {
+    if (checkoutForm.payment_method !== 'Cartão de Crédito' && checkoutForm.payment_method !== 'Cartão de Débito') {
+      return null;
+    }
+    const modality = checkoutForm.payment_method === 'Cartão de Débito' ? 'DEBITO' : 'CREDITO';
+    return simulateLocallyFromTable(
+      feeTable,
+      cartTotal,
+      checkoutForm.card_channel,
+      checkoutForm.card_brand,
+      modality,
+      modality === 'DEBITO' ? 1 : checkoutForm.installments,
+      true
+    );
+  }, [feeTable, cartTotal, checkoutForm.payment_method, checkoutForm.card_channel, checkoutForm.card_brand, checkoutForm.installments]);
+
+  const finalCheckoutTotal = checkoutCardSim && checkoutCardSim.available ? checkoutCardSim.gross_total : cartTotal;
+
   const handleFinishCheckout = async (e: React.FormEvent) => {
     e.preventDefault();
     if (checkoutLoading) return;
+    if (checkoutCardSim && !checkoutCardSim.available) {
+      setCheckoutError(checkoutCardSim.unavailable_reason || 'Modalidade de cartão indisponível.');
+      return;
+    }
     setCheckoutError(null);
     setCheckoutLoading(true);
     try {
@@ -339,6 +384,8 @@ export const KombatShopPublic: React.FC<KombatShopPublicProps> = ({ initialSlug 
           customer_phone: checkoutForm.customer_phone,
           delivery_method: checkoutForm.delivery_method,
           payment_method: checkoutForm.payment_method,
+          card_channel: checkoutForm.card_channel,
+          card_brand: checkoutForm.card_brand,
           change_for: checkoutForm.payment_method === 'Dinheiro' && checkoutForm.change_for ? Number(checkoutForm.change_for) : null,
           installments: checkoutForm.payment_method === 'Cartão de Crédito' ? checkoutForm.installments : 1,
           observation: checkoutForm.observation,
@@ -647,16 +694,23 @@ export const KombatShopPublic: React.FC<KombatShopPublicProps> = ({ initialSlug 
                       <div className="text-3xl font-black text-emerald-500">
                         {formatBRL(selectedVariant && selectedVariant.sale_price > 0 ? selectedVariant.sale_price : activeProduct.price)}
                       </div>
-                      {activeProduct.pix_price && (
-                        <div className="text-xs font-bold text-emerald-400 mt-1">
-                          ⚡ {formatBRL(activeProduct.pix_price)} no Pix ({activeProduct.pix_discount_percent}% OFF)
-                        </div>
-                      )}
-                      {activeProduct.max_installments > 1 && (
-                        <div className={`text-xs mt-1 ${mutedText}`}>
-                          💳 Em até {activeProduct.max_installments}x de {formatBRL(activeProduct.installment_value)}{activeProduct.card_interest_percent === 0 ? ' sem juros' : ''} no cartão
-                        </div>
-                      )}
+                      <div className="text-xs font-bold text-emerald-400 mt-1">
+                        ⚡ À vista no Pix ou dinheiro{activeProduct.pix_price ? `: ${formatBRL(activeProduct.pix_price)} (${activeProduct.pix_discount_percent}% OFF)` : ''}
+                      </div>
+                      <div className={`text-xs mt-1 flex flex-wrap items-center gap-2 ${mutedText}`}>
+                        <span>💳 Até {feeTable?.max_installments || 12}x no cartão com acréscimo</span>
+                        <button
+                          type="button"
+                          onClick={() => setSimModalState({
+                            open: true,
+                            amount: selectedVariant && selectedVariant.sale_price > 0 ? selectedVariant.sale_price : activeProduct.price,
+                            productName: activeProduct.name
+                          })}
+                          className="text-red-400 hover:text-red-300 font-bold underline underline-offset-2"
+                        >
+                          Simular parcelamento
+                        </button>
+                      </div>
                     </>
                   )}
                 </div>
@@ -1254,12 +1308,62 @@ export const KombatShopPublic: React.FC<KombatShopPublicProps> = ({ initialSlug 
                   <input type="number" step="0.01" placeholder="Precisa de troco para quanto? (opcional)" value={checkoutForm.change_for} onChange={e => setCheckoutForm({ ...checkoutForm, change_for: e.target.value })} className="w-full px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-700" />
                 )}
 
-                {checkoutForm.payment_method === 'Cartão de Crédito' && settings.max_installments > 1 && (
-                  <select value={checkoutForm.installments} onChange={e => setCheckoutForm({ ...checkoutForm, installments: Number(e.target.value) })} className="w-full px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-700">
-                    {Array.from({ length: settings.max_installments }, (_, i) => i + 1).map(n => (
-                      <option key={n} value={n}>{n}x de {formatBRL(cartTotal / n)}</option>
-                    ))}
-                  </select>
+                {(checkoutForm.payment_method === 'Cartão de Crédito' || checkoutForm.payment_method === 'Cartão de Débito') && (
+                  <div className="p-3 rounded-xl bg-zinc-950 border border-zinc-800 space-y-2.5 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-zinc-300">Pagamento no Cartão (InfinitePay)</span>
+                      <button
+                        type="button"
+                        onClick={() => setSimModalState({ open: true, amount: cartTotal, productName: 'Carrinho de Compras' })}
+                        className="text-red-400 hover:text-red-300 font-bold underline"
+                      >
+                        Ver tabela
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {CARD_CHANNELS.map(ch => (
+                        <button
+                          key={ch.id}
+                          type="button"
+                          onClick={() => setCheckoutForm({ ...checkoutForm, card_channel: ch.id })}
+                          className={`py-1.5 px-2 rounded-lg border font-bold text-[11px] ${checkoutForm.card_channel === ch.id ? 'bg-red-600 border-red-500 text-white' : 'bg-zinc-900 border-zinc-700 text-zinc-300'}`}
+                        >
+                          {ch.short}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {CARD_BRANDS.map(b => (
+                        <button
+                          key={b.id}
+                          type="button"
+                          onClick={() => setCheckoutForm({ ...checkoutForm, card_brand: b.id })}
+                          className={`py-1 px-2.5 rounded-lg border font-bold text-[11px] ${checkoutForm.card_brand === b.id ? 'bg-white text-zinc-950 border-white' : 'bg-zinc-900 border-zinc-700 text-zinc-300'}`}
+                        >
+                          {b.label}
+                        </button>
+                      ))}
+                    </div>
+                    {checkoutForm.payment_method === 'Cartão de Crédito' && (
+                      <select
+                        value={checkoutForm.installments}
+                        onChange={e => setCheckoutForm({ ...checkoutForm, installments: Number(e.target.value) })}
+                        className="w-full px-3 py-2 rounded-xl bg-zinc-900 border border-zinc-700 text-white"
+                      >
+                        {Array.from({ length: feeTable?.max_installments || 12 }, (_, i) => i + 1).map(n => {
+                          const sim = simulateLocallyFromTable(feeTable, cartTotal, checkoutForm.card_channel, checkoutForm.card_brand, 'CREDITO', n, true);
+                          return (
+                            <option key={n} value={n} disabled={!sim.available}>
+                              {sim.available ? `${n}x — ${sim.installment_summary} (Total ${formatBRL(sim.gross_total)})` : `${n}x — Indisponível`}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    )}
+                    {checkoutCardSim && !checkoutCardSim.available && (
+                      <div className="text-amber-400 font-semibold">{checkoutCardSim.unavailable_reason}</div>
+                    )}
+                  </div>
                 )}
 
                 <textarea rows={2} placeholder="Observações (opcional)" value={checkoutForm.observation} onChange={e => setCheckoutForm({ ...checkoutForm, observation: e.target.value })} className="w-full px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-700" />
@@ -1268,7 +1372,19 @@ export const KombatShopPublic: React.FC<KombatShopPublicProps> = ({ initialSlug 
                   <div className="flex justify-between"><span>Subtotal:</span><span>{formatBRL(cartSubtotal)}</span></div>
                   {cartPixDiscount > 0 && <div className="flex justify-between text-emerald-400"><span>Desconto Pix:</span><span>- {formatBRL(cartPixDiscount)}</span></div>}
                   <div className="flex justify-between"><span>Entrega:</span><span>{deliveryFeeInfo.label}</span></div>
-                  <div className="flex justify-between font-black text-base pt-1 border-t border-zinc-800"><span>Total:</span><span className="text-emerald-400">{formatBRL(cartTotal)}</span></div>
+                  {checkoutCardSim && checkoutCardSim.available && checkoutCardSim.surcharge_amount > 0 && (
+                    <div className="flex justify-between text-amber-400">
+                      <span>Acréscimo cartão ({checkoutCardSim.brand}):</span>
+                      <span>+ {formatBRL(checkoutCardSim.surcharge_amount)}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between font-black text-base pt-1 border-t border-zinc-800">
+                    <span>Total:</span>
+                    <span className="text-emerald-400">{formatBRL(finalCheckoutTotal)}</span>
+                  </div>
+                  {checkoutCardSim && checkoutCardSim.available && checkoutCardSim.modality === 'CREDITO' && (
+                    <div className="text-[11px] text-zinc-400 text-right">{checkoutCardSim.installment_summary}</div>
+                  )}
                 </div>
 
                 {checkoutError && <div className="p-2.5 rounded-xl bg-rose-950 border border-rose-700 text-rose-200 font-bold">{checkoutError}</div>}
@@ -1288,6 +1404,18 @@ export const KombatShopPublic: React.FC<KombatShopPublicProps> = ({ initialSlug 
           <img src={zoomImage} alt="Zoom" className="max-w-full max-h-[90vh] object-contain rounded-xl bg-white p-2" />
         </div>
       )}
+
+      {/* CARD INSTALLMENT SIMULATOR MODAL */}
+      <CardInstallmentSimulatorModal
+        open={simModalState.open}
+        onClose={() => setSimModalState(prev => ({ ...prev, open: false }))}
+        amount={simModalState.amount}
+        productName={simModalState.productName}
+        feeTable={feeTable}
+        defaultChannel={checkoutForm.delivery_method === 'ENTREGA' ? 'LINK' : 'POS'}
+        defaultBrand={checkoutForm.card_brand}
+        publicMode={true}
+      />
 
       {/* SHARE CENTER MODAL */}
       <ShareProductModal

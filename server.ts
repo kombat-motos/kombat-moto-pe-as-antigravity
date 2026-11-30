@@ -21,6 +21,9 @@ import { createFinancialRouter } from "./server/modules/financial/financial.rout
 import { runCatalogMigration } from "./server/modules/catalog/catalog.migration.js";
 import { CatalogService } from "./server/modules/catalog/catalog.service.js";
 import { createPublicCatalogRouter, createAdminCatalogRouter } from "./server/modules/catalog/catalog.routes.js";
+import { runFeesMigration } from "./server/modules/fees/fees.migration.js";
+import { FeesService } from "./server/modules/fees/fees.service.js";
+import { createPublicFeesRouter, createAdminFeesRouter } from "./server/modules/fees/fees.routes.js";
 import { Jimp } from "jimp";
 import jsQR from "jsqr";
 import { readBarcodesFromImageFile } from "zxing-wasm";
@@ -1744,8 +1747,20 @@ async function startServer() {
     }
   });
 
+  // Central Unificada de Taxas, Cartões e Parcelamentos (InfinitePay)
+  runFeesMigration(db);
+  const feesService = new FeesService(db);
+  app.use("/api/public/fees", createPublicFeesRouter(feesService));
+  app.use("/api/fees", createAdminFeesRouter({
+    service: feesService,
+    authenticateToken,
+    requirePermission,
+    hasPermission
+  }));
+
   app.use("/api/financial", createFinancialRouter({
     service: financialService,
+    feesService,
     authenticateToken,
     requirePermission,
     hasPermission

@@ -3,9 +3,11 @@
 
 import { Router, Request, Response, NextFunction } from "express";
 import { FinancialService, FinancialValidationError } from "./financial.service.js";
+import { FeesService } from "../fees/fees.service.js";
 
 export interface FinancialRouterDeps {
   service: FinancialService;
+  feesService?: FeesService;
   authenticateToken: (req: Request, res: Response, next: NextFunction) => void;
   requirePermission: (permission: string) => (req: Request, res: Response, next: NextFunction) => void;
   hasPermission: (user: any, permission: string) => boolean;
@@ -13,7 +15,7 @@ export interface FinancialRouterDeps {
 
 export function createFinancialRouter(deps: FinancialRouterDeps): Router {
   const router = Router();
-  const { service, authenticateToken, requirePermission, hasPermission } = deps;
+  const { service, feesService, authenticateToken, requirePermission, hasPermission } = deps;
 
   // Require at least `receivables:collect` OR `financial:view` to view unified financial data
   const requireFinancialRead = (req: Request, res: Response, next: NextFunction) => {
@@ -97,6 +99,38 @@ export function createFinancialRouter(deps: FinancialRouterDeps): Router {
 
       const idempotencyKey = req.body.idempotency_key || (req.headers['idempotency-key'] as string) || undefined;
 
+      // Optional card fee calculation (pass-through on card payment without reducing debt abatement)
+      let cardSimulation: any = null;
+      const cardMeta = req.body.card_fee;
+      const methodStr = String(req.body.payment_method || 'Pix');
+      const isCardMethod = methodStr.toLowerCase().includes('cart') || methodStr.toLowerCase().includes('déb') || methodStr.toLowerCase().includes('créd');
+
+      if (feesService && isCardMethod && cardMeta && cardMeta.brand && cardMeta.channel) {
+        const modality = cardMeta.modality || (methodStr.toLowerCase().includes('déb') ? 'DEBITO' : 'CREDITO');
+        const requestedPassThrough = cardMeta.pass_through !== undefined ? Boolean(cardMeta.pass_through) : true;
+        const canAbsorb = req.user?.role === 'ADMIN' || hasPermission(req.user, 'financial:manage');
+        const passThrough = !requestedPassThrough && !canAbsorb ? true : requestedPassThrough;
+
+        cardSimulation = feesService.simulate({
+          net_amount: Number(req.body.amount),
+          channel: cardMeta.channel,
+          brand: cardMeta.brand,
+          modality,
+          installments: modality === 'DEBITO' ? 1 : Number(cardMeta.installments || 1),
+          pass_through: passThrough
+        });
+
+        if (!cardSimulation.available) {
+          return res.status(400).json({ error: cardSimulation.unavailable_reason || 'Modalidade de cartão indisponível.' });
+        }
+      }
+
+      const obsBase = String(req.body.observation || '').trim();
+      const cardObs = cardSimulation
+        ? `[InfinitePay ${cardSimulation.channel_label} | ${cardSimulation.brand} | ${cardSimulation.modality === 'DEBITO' ? 'Débito' : `Crédito ${cardSimulation.installments}x`} | Taxa ${cardSimulation.rate_percent}% | Cobrado R$ ${cardSimulation.gross_total.toFixed(2)} | Abatido R$ ${cardSimulation.net_target.toFixed(2)}]`
+        : '';
+      const combinedObs = [obsBase, cardObs].filter(Boolean).join(' ');
+
       const result = service.receivePayment({
         customer_id: Number(req.body.customer_id),
         amount: req.body.amount,
@@ -107,14 +141,47 @@ export function createFinancialRouter(deps: FinancialRouterDeps): Router {
         selected_credit_ids: Array.isArray(req.body.selected_credit_ids) ? req.body.selected_credit_ids.map(Number) : undefined,
         additions: req.body.additions,
         discounts: req.body.discounts,
-        observation: req.body.observation,
+        observation: combinedObs || undefined,
         received_by: req.body.received_by || req.user?.name || req.user?.username,
         idempotency_key: idempotencyKey,
         operator_user_id: req.user!.id,
         operator_username: req.user!.username,
         operator_role: req.user!.role
       });
-      res.json(result);
+
+      if (feesService && cardSimulation && !result.idempotent_replay) {
+        try {
+          feesService.recordCardTransaction({
+            origin_type: 'RECEBIMENTO',
+            origin_id: result.payment_id,
+            payment_id: result.payment_id,
+            customer_id: Number(req.body.customer_id),
+            customer_name: result.receipt?.customer_name || null,
+            operator_name: cardSimulation.operator_name,
+            channel: cardSimulation.channel,
+            brand: cardSimulation.brand,
+            modality: cardSimulation.modality,
+            installments: cardSimulation.installments,
+            pass_through: cardSimulation.pass_through,
+            rate_percent: cardSimulation.rate_percent,
+            rule_version: cardSimulation.rule_version,
+            original_amount_cents: cardSimulation.net_target_cents,
+            gross_charged_cents: cardSimulation.gross_total_cents,
+            surcharge_cents: cardSimulation.surcharge_cents,
+            expected_fee_cents: cardSimulation.fee_cents,
+            expected_net_cents: cardSimulation.estimated_store_net_cents,
+            absorb_reason: cardMeta?.absorb_reason || null,
+            created_by: req.user?.name || req.user?.username
+          });
+        } catch (cardErr) {
+          console.error('[FEES] Failed to log card transaction for payment:', cardErr);
+        }
+      }
+
+      res.json({
+        ...result,
+        card_fee_summary: cardSimulation
+      });
     } catch (err) {
       handleErr(res, err);
     }
