@@ -12,6 +12,7 @@
     "build": "vite build && npx esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server.js",
     "start": "node dist-server.js",
     "preview": "vite preview",
+    "sync:gdrive": "powershell -ExecutionPolicy Bypass -File ./scripts/sync_all.ps1",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit"
   },
