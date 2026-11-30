@@ -18,6 +18,7 @@ const TEST_PORT = 3459;
 const BASE_URL = `http://127.0.0.1:${TEST_PORT}`;
 const JWT_SECRET = process.env.JWT_SECRET || 'kombat-moto-secret-key-2024';
 
+fs.mkdirSync(path.dirname(TEST_DB), { recursive: true });
 fs.copyFileSync(SRC_DB, TEST_DB);
 
 const serverProc = spawn('node', [path.join(ROOT, 'dist-server.js')], {
