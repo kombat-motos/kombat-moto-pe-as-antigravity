@@ -45,6 +45,11 @@ import {
 } from 'lucide-react';
 import { searchSmartProducts } from '../utils/smartSearch';
 import { calculateBillingDueDate, formatBillingDueDateBR } from '../utils/billingDate';
+import {
+  INFINITEPAY_POS_CREDIT_FEES,
+  INFINITEPAY_POS_DEBIT_FEE,
+  calculateInfinitePayPassThrough,
+} from '../utils/infinitePayFees';
 
 export interface SaleItem {
   product_id?: number;
@@ -228,7 +233,7 @@ const PDVTabComponent: React.FC<PDVTabProps> = ({
     todaySales,
     totalToday,
     currentUser,
-    cardFeesSettings = { 1: 0, 2: 3.5, 3: 4.5, 4: 5.5, 5: 6.5, 6: 7.5, 10: 10.5, 12: 12.5 },
+    cardFeesSettings = INFINITEPAY_POS_CREDIT_FEES,
     companyLogo,
   } = data;
 
@@ -451,17 +456,34 @@ const PDVTabComponent: React.FC<PDVTabProps> = ({
     return mechanics.find(m => String(m.id) === String(form.mechanic_id)) || null;
   }, [form.mechanic_id, mechanics]);
 
-  // Parcelamento e taxas de cartão
+  // Parcelamento e taxas de cartão (Tabela Oficial InfinitePay)
   const activeInstallments = form.installments || 1;
+  const isCardCreditSelected =
+    form.payment_method === 'Cartão Crédito' ||
+    (form.payment_method === 'Cartão' && form.sale_condition === 'Prazo');
+  const isCardDebitSelected =
+    form.payment_method === 'Cartão Débito' ||
+    (form.payment_method === 'Cartão' && form.sale_condition === 'Vista');
+
+  const cardFeeCalculation = useMemo(() => {
+    const subtotalWithAdjustments = Math.max(0, cartBaseTotal - currentDiscount + currentSurcharge);
+    if (isCardCreditSelected) {
+      const rate = cardFeesSettings[activeInstallments] ?? INFINITEPAY_POS_CREDIT_FEES[activeInstallments] ?? 0;
+      return calculateInfinitePayPassThrough(subtotalWithAdjustments, rate, activeInstallments);
+    }
+    if (isCardDebitSelected) {
+      return calculateInfinitePayPassThrough(subtotalWithAdjustments, INFINITEPAY_POS_DEBIT_FEE, 1);
+    }
+    return null;
+  }, [cartBaseTotal, currentDiscount, currentSurcharge, isCardCreditSelected, isCardDebitSelected, activeInstallments, cardFeesSettings]);
+
   const cartGrandTotal = useMemo(() => {
     const subtotalWithAdjustments = Math.max(0, cartBaseTotal - currentDiscount + currentSurcharge);
-    if ((form.payment_method === 'Cartão Crédito' || (form.payment_method === 'Cartão' && form.sale_condition === 'Prazo')) && activeInstallments > 1) {
-      const fee = cardFeesSettings[activeInstallments] || 0;
-      const divisor = 1 - (fee / 100);
-      return divisor > 0 ? (subtotalWithAdjustments / divisor) : subtotalWithAdjustments;
+    if (cardFeeCalculation) {
+      return cardFeeCalculation.grossTotal;
     }
     return subtotalWithAdjustments;
-  }, [cartBaseTotal, currentDiscount, currentSurcharge, form.payment_method, form.sale_condition, activeInstallments, cardFeesSettings]);
+  }, [cartBaseTotal, currentDiscount, currentSurcharge, cardFeeCalculation]);
 
   // Valor recebido e troco calculado na mesma tela
   const [paymentReceivedInput, setPaymentReceivedInput] = useState<string>('');
@@ -1448,23 +1470,48 @@ const PDVTabComponent: React.FC<PDVTabProps> = ({
             </div>
 
             {/* Painel Contextual de Detalhes da Forma Selecionada */}
-            {(form.payment_method === 'Cartão Crédito' || (form.payment_method === 'Cartão' && form.sale_condition === 'Prazo') || form.payment_method === 'Crediário') && (
-              <div className="bg-[#0E1726] border border-[#1F2E47] p-2 rounded-xl flex items-center justify-between text-xs">
-                <span className="font-bold text-slate-300 flex items-center gap-1.5">
-                  <CreditCard size={13} className="text-purple-400" />
-                  Parcelas:
+            {(isCardCreditSelected || form.payment_method === 'Crediário') && (
+              <div className="bg-[#0E1726] border border-[#1F2E47] p-2 rounded-xl space-y-1.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-slate-300 flex items-center gap-1.5 shrink-0">
+                    <CreditCard size={13} className="text-purple-400" />
+                    Parcelas:
+                  </span>
+                  <select
+                    value={activeInstallments}
+                    onChange={e => onInstallmentsChange && onInstallmentsChange(parseInt(e.target.value) || 1)}
+                    className="bg-[#080D1A] border border-[#1F2E47] rounded-lg px-2 py-1 text-xs font-mono font-bold text-white outline-none cursor-pointer max-w-[230px]"
+                  >
+                    {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(num => {
+                      const baseSub = Math.max(0, cartBaseTotal - currentDiscount + currentSurcharge);
+                      const rate = isCardCreditSelected
+                        ? (cardFeesSettings[num] ?? INFINITEPAY_POS_CREDIT_FEES[num] ?? 0)
+                        : 0;
+                      const sim = calculateInfinitePayPassThrough(baseSub, rate, num);
+                      return (
+                        <option key={num} value={num}>
+                          {num}x de {formatBRL(sim.installmentValue)}{rate > 0 ? ` (${rate.toFixed(2).replace('.', ',')}%)` : ''}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+                {cardFeeCalculation && cardFeeCalculation.surchargeAmount > 0 && (
+                  <div className="flex items-center justify-between text-[10px] text-purple-300/90 border-t border-[#1F2E47]/70 pt-1">
+                    <span>InfinitePay ({cardFeeCalculation.feePercent.toFixed(2).replace('.', ',')}%): +{formatBRL(cardFeeCalculation.surchargeAmount)}</span>
+                    <span className="font-mono font-bold text-white">{cardFeeCalculation.installmentSummary}</span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {isCardDebitSelected && cardFeeCalculation && cardFeeCalculation.surchargeAmount > 0 && (
+              <div className="bg-[#0E1726] border border-[#1F2E47] px-2.5 py-1.5 rounded-xl flex items-center justify-between text-[11px] text-sky-300">
+                <span className="font-bold flex items-center gap-1.5">
+                  <CreditCard size={12} className="text-sky-400" />
+                  Taxa Débito InfinitePay ({cardFeeCalculation.feePercent.toFixed(2).replace('.', ',')}%):
                 </span>
-                <select
-                  value={activeInstallments}
-                  onChange={e => onInstallmentsChange && onInstallmentsChange(parseInt(e.target.value) || 1)}
-                  className="bg-[#080D1A] border border-[#1F2E47] rounded-lg px-2 py-1 text-xs font-mono font-bold text-white outline-none cursor-pointer"
-                >
-                  {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 18, 24].map(num => (
-                    <option key={num} value={num}>
-                      {num}x {num > 1 ? `de ${formatBRL(cartGrandTotal / num)}` : 'à vista'}
-                    </option>
-                  ))}
-                </select>
+                <span className="font-mono font-bold text-white">+{formatBRL(cardFeeCalculation.surchargeAmount)}</span>
               </div>
             )}
 

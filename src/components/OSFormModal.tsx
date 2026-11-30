@@ -34,6 +34,11 @@ import SmartProductSearch from './common/SmartProductSearch';
 import ProductVariantSelectorModal, { SelectedVariantResult } from './products/ProductVariantSelectorModal';
 import { CustomerItem, MotorcycleItem, ProductItem, ServiceItem } from '../utils/smartSearch';
 import { calculateBillingDueDate } from '../utils/billingDate';
+import {
+  INFINITEPAY_POS_CREDIT_FEES,
+  INFINITEPAY_POS_DEBIT_FEE,
+  calculateInfinitePayPassThrough,
+} from '../utils/infinitePayFees';
 
 export interface SaleItem {
   product_id?: number;
@@ -63,6 +68,7 @@ export interface OSFormState {
   km: string;
   charge_type?: 'vista' | 'credito_30_dias' | 'atacado';
   installments?: number;
+  card_modality?: 'CREDITO' | 'DEBITO';
 }
 
 export interface OSFormModalProps {
@@ -86,6 +92,7 @@ export interface OSFormModalProps {
   isCustomerReallyBlocked: (customer: any) => boolean;
   getCustomerRemainingCredit: (customerId: number) => number;
   formatBRL: (val: any) => string;
+  cardFeesSettings?: Record<number, number>;
 }
 
 export const OSFormModal: React.FC<OSFormModalProps> = ({
@@ -109,6 +116,7 @@ export const OSFormModal: React.FC<OSFormModalProps> = ({
   isCustomerReallyBlocked,
   getCustomerRemainingCredit,
   formatBRL,
+  cardFeesSettings = INFINITEPAY_POS_CREDIT_FEES,
 }) => {
   const [activeItemTab, setActiveItemTab] = useState<'all' | 'parts' | 'services'>('all');
   const [isConfirmFinalizeOpen, setIsConfirmFinalizeOpen] = useState(false);
@@ -152,8 +160,27 @@ export const OSFormModal: React.FC<OSFormModalProps> = ({
     // Subtotal Total de Serviços
     const servicesTotal = serviceItemsSubtotal + fixedServicesSubtotal + laborManual;
 
-    // Total Geral
-    const grandTotal = partsSubtotal + servicesTotal;
+    // Total Base (sem taxas de cartão)
+    const baseTotal = partsSubtotal + servicesTotal;
+
+    // Cálculo de Taxa InfinitePay quando pagamento for Cartão
+    let cardSurcharge = 0;
+    let cardFeePercent = 0;
+    let cardInstallmentSummary = '';
+    let grandTotal = baseTotal;
+
+    if (osForm.payment_method === 'Cartão' && baseTotal > 0) {
+      const modality = osForm.card_modality || 'CREDITO';
+      const inst = modality === 'DEBITO' ? 1 : Math.max(1, Math.min(12, osForm.installments || 1));
+      const rate = modality === 'DEBITO'
+        ? INFINITEPAY_POS_DEBIT_FEE
+        : (cardFeesSettings[inst] ?? INFINITEPAY_POS_CREDIT_FEES[inst] ?? 0);
+      const calc = calculateInfinitePayPassThrough(baseTotal, rate, inst);
+      grandTotal = calc.grossTotal;
+      cardSurcharge = calc.surchargeAmount;
+      cardFeePercent = calc.feePercent;
+      cardInstallmentSummary = calc.installmentSummary;
+    }
 
     return {
       partsCount: partsItems.length,
@@ -164,9 +191,22 @@ export const OSFormModal: React.FC<OSFormModalProps> = ({
       laborManual,
       internalsSubtotal,
       servicesTotal,
+      baseTotal,
+      cardSurcharge,
+      cardFeePercent,
+      cardInstallmentSummary,
       grandTotal,
     };
-  }, [osForm.items, osForm.selected_fixed_services, osForm.labor_value, osForm.internal_services]);
+  }, [
+    osForm.items,
+    osForm.selected_fixed_services,
+    osForm.labor_value,
+    osForm.internal_services,
+    osForm.payment_method,
+    osForm.card_modality,
+    osForm.installments,
+    cardFeesSettings,
+  ]);
 
   // Motos do cliente selecionado
   const customerMotos = useMemo(() => {
@@ -1092,6 +1132,73 @@ export const OSFormModal: React.FC<OSFormModalProps> = ({
                   ))}
                 </div>
 
+                {/* Opções extras quando Cartão (Tabela Oficial InfinitePay) */}
+                {osForm.payment_method === 'Cartão' && (
+                  <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-2.5">
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setOsForm(prev => ({ ...prev, card_modality: 'CREDITO', installments: prev.installments || 1 }))}
+                        className={`py-1.5 px-2 rounded-lg text-[11px] font-black uppercase tracking-wider border transition-all ${
+                          (osForm.card_modality || 'CREDITO') === 'CREDITO'
+                            ? 'bg-purple-600 border-purple-500 text-white shadow'
+                            : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        Crédito
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setOsForm(prev => ({ ...prev, card_modality: 'DEBITO', installments: 1 }))}
+                        className={`py-1.5 px-2 rounded-lg text-[11px] font-black uppercase tracking-wider border transition-all ${
+                          osForm.card_modality === 'DEBITO'
+                            ? 'bg-sky-600 border-sky-500 text-white shadow'
+                            : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        Débito ({INFINITEPAY_POS_DEBIT_FEE.toFixed(2).replace('.', ',')}%)
+                      </button>
+                    </div>
+
+                    {(osForm.card_modality || 'CREDITO') === 'CREDITO' && (
+                      <div>
+                        <label className="block text-[9px] font-black uppercase text-purple-400 mb-1">
+                          Parcelamento InfinitePay (1x a 12x)
+                        </label>
+                        <select
+                          value={Math.max(1, Math.min(12, osForm.installments || 1))}
+                          onChange={e => setOsForm(prev => ({ ...prev, installments: parseInt(e.target.value) || 1 }))}
+                          className="w-full px-2.5 py-2 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono font-bold text-white outline-none focus:border-purple-500 cursor-pointer"
+                        >
+                          {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(num => {
+                            const rate = cardFeesSettings[num] ?? INFINITEPAY_POS_CREDIT_FEES[num] ?? 0;
+                            const sim = calculateInfinitePayPassThrough(financialTotals.baseTotal, rate, num);
+                            return (
+                              <option key={num} value={num}>
+                                {num}x de {formatBRL(sim.installmentValue)} ({rate.toFixed(2).replace('.', ',')}% — Total {formatBRL(sim.grossTotal)})
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+                    )}
+
+                    {financialTotals.cardSurcharge > 0 && (
+                      <div className="p-2 bg-purple-500/10 border border-purple-500/30 rounded-lg text-[11px] space-y-0.5">
+                        <div className="flex justify-between text-purple-300 font-bold">
+                          <span>Taxa InfinitePay ({financialTotals.cardFeePercent.toFixed(2).replace('.', ',')}%):</span>
+                          <span className="font-mono">+{formatBRL(financialTotals.cardSurcharge)}</span>
+                        </div>
+                        {(osForm.card_modality || 'CREDITO') === 'CREDITO' && (
+                          <div className="text-[10px] text-slate-300 font-mono font-bold">
+                            {financialTotals.cardInstallmentSummary}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {/* Opções extras quando Fiado */}
                 {osForm.payment_method === 'Fiado' && (
                   <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-2.5">
@@ -1156,6 +1263,14 @@ export const OSFormModal: React.FC<OSFormModalProps> = ({
                   <span className="font-bold flex items-center gap-1.5"><Wrench size={13} /> Subtotal Serviços:</span>
                   <span className="font-bold text-slate-200">{formatBRL(financialTotals.servicesTotal)}</span>
                 </div>
+                {financialTotals.cardSurcharge > 0 && (
+                  <div className="flex justify-between items-center text-purple-400">
+                    <span className="font-bold flex items-center gap-1.5">
+                      <CreditCard size={13} /> Taxa InfinitePay ({financialTotals.cardFeePercent.toFixed(2).replace('.', ',')}%):
+                    </span>
+                    <span className="font-bold font-mono">+{formatBRL(financialTotals.cardSurcharge)}</span>
+                  </div>
+                )}
               </div>
 
               {/* Linha Divisória */}
@@ -1166,7 +1281,11 @@ export const OSFormModal: React.FC<OSFormModalProps> = ({
                 <div>
                   <span className="text-[10px] font-black uppercase tracking-widest text-rose-500 block">Total Geral da O.S.</span>
                   <span className="text-[11px] font-bold text-slate-400">
-                    {osForm.payment_method} {osForm.payment_method === 'Fiado' && osForm.installments && osForm.installments > 1 ? `(${osForm.installments}x)` : ''}
+                    {osForm.payment_method === 'Cartão'
+                      ? (osForm.card_modality === 'DEBITO'
+                          ? 'Cartão Débito (InfinitePay)'
+                          : `Cartão Crédito (${osForm.installments || 1}x)`)
+                      : `${osForm.payment_method}${osForm.payment_method === 'Fiado' && osForm.installments && osForm.installments > 1 ? ` (${osForm.installments}x)` : ''}`}
                   </span>
                 </div>
                 <div className="text-right">

@@ -98,6 +98,12 @@ import { ConfirmModal } from './components/common/ConfirmModal';
 import SmartProductSearch from './components/common/SmartProductSearch';
 import SmartCustomerSearch from './components/common/SmartCustomerSearch';
 import OSFormModal from './components/OSFormModal';
+import {
+  INFINITEPAY_POS_CREDIT_FEES,
+  INFINITEPAY_POS_DEBIT_FEE,
+  calculateInfinitePayPassThrough,
+  getInitialInfinitePayFees,
+} from './utils/infinitePayFees';
 import CustomerModal, { CustomerData } from './components/CustomerModal';
 import { calculateBillingDueDate } from './utils/billingDate';
 import { searchSmartProducts } from './utils/smartSearch';
@@ -1422,14 +1428,30 @@ export default function App() {
       if (Array.isArray(workshopPurchasesData)) setWorkshopPurchases(workshopPurchasesData);
       if (Array.isArray(creditData)) setCredit(creditData);
 
-      // Sync settings from localStorage safely
+      // Sync card fees from official InfinitePay backend table (Single Source of Truth)
       try {
-        const savedFees = localStorage.getItem('cardFeesSettings');
-        if (savedFees && savedFees !== 'undefined' && savedFees !== 'null') {
-          setCardFeesSettings(JSON.parse(savedFees));
+        const feesResp = await fetch('/api/public/fees/table');
+        if (feesResp.ok) {
+          const feesData = await feesResp.json();
+          const posVisaCredit = (feesData?.rules || []).filter(
+            (r: any) => r.channel === 'POS' && r.brand === 'Visa' && r.modality === 'CREDITO' && r.active && r.rate_percent !== null
+          );
+          if (posVisaCredit.length > 0) {
+            const liveMap: Record<number, number> = { ...INFINITEPAY_POS_CREDIT_FEES };
+            for (const rule of posVisaCredit) {
+              liveMap[Number(rule.installments)] = Number(rule.rate_percent);
+            }
+            setCardFeesSettings(liveMap);
+            localStorage.setItem('cardFeesSettings', JSON.stringify(liveMap));
+          } else {
+            setCardFeesSettings(getInitialInfinitePayFees());
+          }
+        } else {
+          setCardFeesSettings(getInitialInfinitePayFees());
         }
       } catch (errFees) {
-        console.warn('Erro ao ler cardFeesSettings:', errFees);
+        console.warn('Erro ao sincronizar tabela InfinitePay:', errFees);
+        setCardFeesSettings(getInitialInfinitePayFees());
       }
 
       // Stats Robustos
@@ -1740,14 +1762,8 @@ export default function App() {
     localStorage.setItem('companyData', JSON.stringify(companyData));
   }, [companyData]);
 
-  // --- Settings & Financial Props (Read-only for App, Managed by FinancialTab) ---
-  const [cardFeesSettings, setCardFeesSettings] = useState<Record<number, number>>(() => {
-    const DEFAULT_CARD_FEES = {
-      1: 3.05, 2: 4.3, 3: 5.25, 4: 6.20, 5: 7.15, 6: 8.01,
-      7: 8.90, 8: 9.85, 9: 10.80, 10: 11.75, 11: 12.70, 12: 13.65
-    };
-    return safeJsonParse(typeof localStorage !== 'undefined' ? localStorage.getItem('cardFeesSettings') : null, DEFAULT_CARD_FEES);
-  });
+  // --- Settings & Financial Props (Synced with Central de Taxas InfinitePay) ---
+  const [cardFeesSettings, setCardFeesSettings] = useState<Record<number, number>>(() => getInitialInfinitePayFees());
 
   // Parts Order State
   const [distributors, setDistributors] = useState<Distributor[]>([]);
@@ -2728,16 +2744,27 @@ export default function App() {
     let finalItems = [...pdvForm.items];
 
     const isCardCredit = pdvForm.payment_method === 'Cartão Crédito' || (pdvForm.payment_method === 'Cartão' && pdvForm.sale_condition === 'Prazo');
-    if (isCardCredit && pdvForm.installments > 1) {
-      const fee = cardFeesSettings[pdvForm.installments] || 0;
-      const divisor = 1 - (fee / 100);
-      total = divisor > 0 ? (subtotalWithDiscount / divisor) : subtotalWithDiscount;
-      const diff = total - subtotalWithDiscount;
-      if (diff > 0) {
+    const isCardDebit = pdvForm.payment_method === 'Cartão Débito' || (pdvForm.payment_method === 'Cartão' && pdvForm.sale_condition === 'Vista');
+    if (isCardCredit && subtotalWithDiscount > 0) {
+      const inst = Math.max(1, Math.min(12, pdvForm.installments || 1));
+      const rate = cardFeesSettings[inst] ?? INFINITEPAY_POS_CREDIT_FEES[inst] ?? 0;
+      const calc = calculateInfinitePayPassThrough(subtotalWithDiscount, rate, inst);
+      total = calc.grossTotal;
+      if (calc.surchargeAmount > 0) {
         finalItems.push({
-          description: `TAXA DE PARCELAMENTO (${pdvForm.installments}x)`,
+          description: `TAXA CARTÃO INFINITEPAY (${inst}x - ${rate.toFixed(2).replace('.', ',')}%)`,
           quantity: 1,
-          price: diff
+          price: calc.surchargeAmount
+        });
+      }
+    } else if (isCardDebit && subtotalWithDiscount > 0) {
+      const calc = calculateInfinitePayPassThrough(subtotalWithDiscount, INFINITEPAY_POS_DEBIT_FEE, 1);
+      total = calc.grossTotal;
+      if (calc.surchargeAmount > 0) {
+        finalItems.push({
+          description: `TAXA DÉBITO INFINITEPAY (${INFINITEPAY_POS_DEBIT_FEE.toFixed(2).replace('.', ',')}%)`,
+          quantity: 1,
+          price: calc.surchargeAmount
         });
       }
     }
@@ -2936,6 +2963,27 @@ export default function App() {
     }));
     
     let finalItems = [...osForm.items, ...fixedServiceItems];
+
+    // Aplicar tabela oficial InfinitePay quando a O.S. for paga no Cartão
+    if (osForm.payment_method === 'Cartão' && totalBase > 0) {
+      const modality = (osForm as any).card_modality || 'CREDITO';
+      const inst = modality === 'DEBITO' ? 1 : Math.max(1, Math.min(12, (osForm as any).installments || 1));
+      const rate = modality === 'DEBITO'
+        ? INFINITEPAY_POS_DEBIT_FEE
+        : (cardFeesSettings[inst] ?? INFINITEPAY_POS_CREDIT_FEES[inst] ?? 0);
+      const calc = calculateInfinitePayPassThrough(totalBase, rate, inst);
+      total = calc.grossTotal;
+      if (calc.surchargeAmount > 0) {
+        finalItems.push({
+          description: modality === 'DEBITO'
+            ? `TAXA DÉBITO INFINITEPAY (${rate.toFixed(2).replace('.', ',')}%)`
+            : `TAXA CARTÃO INFINITEPAY (${inst}x - ${rate.toFixed(2).replace('.', ',')}%)`,
+          quantity: 1,
+          price: calc.surchargeAmount,
+          type: 'Taxa Cartão'
+        });
+      }
+    }
     
     if (laborValueManual > 0) {
       finalItems.push({
@@ -10003,6 +10051,7 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
           fixedServices={sortedFixedServices}
           registeredServices={sortedRegisteredServices}
           sales={sales}
+          cardFeesSettings={cardFeesSettings}
           handleCompleteOS={async (options) => {
             if (options?.isDraft) {
               setOsForm(prev => ({ ...prev, status: 'Aberto' }));
