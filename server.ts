@@ -18,6 +18,9 @@ import { createAIInstructionsRouter } from "./server/modules/ai-instructions/ai-
 import { runFinancialMigration, toCents, fromCents, normalizePaymentMethod, computeDueStatus, computePaymentStatus, normalizeDateYMD, getTodayYMD } from "./server/modules/financial/financial.migration.js";
 import { FinancialService, FinancialValidationError } from "./server/modules/financial/financial.service.js";
 import { createFinancialRouter } from "./server/modules/financial/financial.routes.js";
+import { runCatalogMigration } from "./server/modules/catalog/catalog.migration.js";
+import { CatalogService } from "./server/modules/catalog/catalog.service.js";
+import { createPublicCatalogRouter, createAdminCatalogRouter } from "./server/modules/catalog/catalog.routes.js";
 import { Jimp } from "jimp";
 import jsQR from "jsqr";
 import { readBarcodesFromImageFile } from "zxing-wasm";
@@ -1747,6 +1750,35 @@ async function startServer() {
     requirePermission,
     hasPermission
   }));
+
+  // Kombat Shop 3.0 — Public & Admin Catalog Engine
+  const catalogMig = runCatalogMigration(db);
+  console.log('[CATALOG 3.0 MIGRATION]', JSON.stringify(catalogMig));
+  const catalogService = new CatalogService(db);
+  app.use("/api/public/catalog", createPublicCatalogRouter(catalogService));
+  app.use("/api/catalog/admin", createAdminCatalogRouter({
+    service: catalogService,
+    authenticateToken,
+    requirePermission,
+    hasPermission
+  }));
+
+  // Dynamic SEO Sitemap for public catalog & products
+  app.get("/sitemap.xml", (req, res) => {
+    try {
+      const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
+      const baseUrl = `${proto}://${req.get('host')}`;
+      const rows = db.prepare("SELECT id, catalog_slug FROM products WHERE COALESCE(catalog_visible, 1) = 1 AND catalog_slug IS NOT NULL ORDER BY id DESC LIMIT 5000").all() as any[];
+      const urls = [
+        `<url><loc>${baseUrl}/catalogo</loc><changefreq>daily</changefreq><priority>1.0</priority></url>`,
+        ...rows.map(r => `<url><loc>${baseUrl}/catalogo/produto/${r.catalog_slug}</loc><changefreq>weekly</changefreq><priority>0.8</priority></url>`)
+      ];
+      res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+      res.send(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join('\n')}\n</urlset>`);
+    } catch (err: any) {
+      res.status(500).send('Error generating sitemap');
+    }
+  });
 
   // ==========================================
   // AUTH ROUTES BLINDADAS
@@ -7820,7 +7852,70 @@ ${promptText}`,
   } else {
     app.use(express.static(path.join(__dirname, "dist")));
     app.get("*", (req, res) => {
-      res.sendFile(path.join(__dirname, "dist", "index.html"));
+      const indexPath = path.join(__dirname, "dist", "index.html");
+      // Server-side Open Graph + JSON-LD SEO injection for public product & catalog URLs
+      if (req.path.startsWith('/catalogo')) {
+        try {
+          let html = fs.readFileSync(indexPath, 'utf-8');
+          const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
+          const baseUrl = `${proto}://${req.get('host')}`;
+          const settings = catalogService.getSettings();
+          let title = `${settings.store_name} — Catálogo Digital Oficial`;
+          let desc = settings.banner_subtitle || 'Peças, acessórios e oficina especializada em motos.';
+          let ogImg = '';
+          let canonical = `${baseUrl}${req.path}`;
+          let jsonLd = '';
+
+          const prodMatch = req.path.match(/^\/catalogo\/produto\/([^/]+)/);
+          if (prodMatch) {
+            const found = catalogService.getPublicProductBySlugOrId(baseUrl, decodeURIComponent(prodMatch[1]));
+            if (found?.product) {
+              const p = found.product;
+              const priceStr = p.price_on_request ? 'Sob consulta' : `R$ ${Number(p.price || 0).toFixed(2).replace('.', ',')}`;
+              title = `${p.name} | ${settings.store_name}`;
+              desc = `${p.brand ? `${p.brand} • ` : ''}${p.application_summary ? `${p.application_summary} • ` : ''}${priceStr} — Confira no catálogo oficial da ${settings.store_name}.`;
+              ogImg = p.image_url || '';
+              canonical = `${baseUrl}/catalogo/produto/${p.slug}`;
+              jsonLd = `<script type="application/ld+json">${JSON.stringify({
+                '@context': 'https://schema.org',
+                '@type': 'Product',
+                name: p.name,
+                sku: p.sku || String(p.id),
+                brand: p.brand ? { '@type': 'Brand', name: p.brand } : undefined,
+                image: p.images || [],
+                description: desc,
+                offers: {
+                  '@type': 'Offer',
+                  priceCurrency: 'BRL',
+                  price: p.price,
+                  availability: p.available ? 'https://schema.org/InStock' : 'https://schema.org/OutOfStock',
+                  url: canonical
+                }
+              })}</script>`;
+            }
+          }
+
+          const esc = (s: string) => String(s || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+          const metaTags = [
+            `<title>${esc(title)}</title>`,
+            `<meta name="description" content="${esc(desc)}" />`,
+            `<link rel="canonical" href="${esc(canonical)}" />`,
+            `<meta property="og:type" content="${prodMatch ? 'product' : 'website'}" />`,
+            `<meta property="og:title" content="${esc(title)}" />`,
+            `<meta property="og:description" content="${esc(desc)}" />`,
+            `<meta property="og:url" content="${esc(canonical)}" />`,
+            ogImg ? `<meta property="og:image" content="${esc(ogImg)}" />` : '',
+            jsonLd
+          ].filter(Boolean).join('\n    ');
+
+          html = html.replace(/<title>.*?<\/title>/i, '').replace('</head>', `    ${metaTags}\n  </head>`);
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          return res.send(html);
+        } catch (seoErr) {
+          console.warn('[SEO INJECT WARN]', seoErr);
+        }
+      }
+      res.sendFile(indexPath);
     });
   }
 

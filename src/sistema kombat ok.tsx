@@ -75,6 +75,7 @@ import PurchaseOrdersModule from './components/PurchaseOrdersModule';
 import InventoryTab from './components/InventoryTab';
 import { ProductDetailsDrawer } from './components/stock/ProductDetailsDrawer';
 import FinancialTab from './components/FinancialTab';
+import { CatalogAdminPanel } from './components/catalog/CatalogAdminPanel';
 import CRMTab from './components/CRMTab';
 import OSTab from './components/OSTab';
 import AIInstructionsDashboard from './components/ai-instructions/AIInstructionsDashboard';
@@ -7934,7 +7935,7 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
           {hasAccess(['Administrador', 'Atendente']) && (
             <SidebarItem
               icon={MessageCircle}
-              label="Catálogo Komat"
+              label="Kombat Shop 3.0"
               active={isCatalogModalOpen}
               onClick={() => { setIsCatalogModalOpen(true); setIsSidebarOpen(false); }}
             />
@@ -10380,9 +10381,10 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
       {/* Professional Catalog */}
       <AnimatePresence>
         {isCatalogModalOpen && (
-          <ProfessionalCatalog 
-            products={products} 
-            onClose={() => setIsCatalogModalOpen(false)} 
+          <CatalogAdminPanel
+            isOpen={isCatalogModalOpen}
+            onClose={() => setIsCatalogModalOpen(false)}
+            onRefreshErp={() => fetchData(true)}
           />
         )}
       </AnimatePresence>
