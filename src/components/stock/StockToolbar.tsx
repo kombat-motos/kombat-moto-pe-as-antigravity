@@ -12,7 +12,8 @@ import {
   Trash2, 
   X, 
   SlidersHorizontal,
-  RotateCcw
+  RotateCcw,
+  FolderEdit
 } from 'lucide-react';
 import { QuickFilterType } from './types';
 
@@ -47,6 +48,7 @@ interface StockToolbarProps {
   onOpenMassPriceUpdate: () => void;
   onOpenMassCreditUpdate: () => void;
   onOpenMassWholesaleUpdate?: () => void;
+  onOpenBulkCategoryModal: () => void;
   onAddNewProduct: () => void;
   selectedProductIds: number[];
   onClearSelection: () => void;
@@ -76,6 +78,7 @@ export const StockToolbar: React.FC<StockToolbarProps> = ({
   onOpenMassPriceUpdate,
   onOpenMassCreditUpdate,
   onOpenMassWholesaleUpdate,
+  onOpenBulkCategoryModal,
   onAddNewProduct,
   selectedProductIds,
   onClearSelection,
@@ -101,6 +104,7 @@ export const StockToolbar: React.FC<StockToolbarProps> = ({
     { id: 'NO_IMAGE', label: 'SEM IMAGEM' },
     { id: 'NO_EAN', label: 'SEM EAN' },
     { id: 'NO_LOCATION', label: 'SEM LOCALIZAÇÃO' },
+    { id: 'NO_CATEGORY', label: 'SEM CATEGORIA' },
   ];
 
   return (
@@ -399,6 +403,22 @@ export const StockToolbar: React.FC<StockToolbarProps> = ({
               </button>
             );
           })}
+
+          {/* Botão Editar Categorias em Massa (exatamente na barra de chips ao lado de SEM LOCALIZAÇÃO) */}
+          <button
+            type="button"
+            onClick={onOpenBulkCategoryModal}
+            className="px-3.5 py-1.5 rounded-xl text-xs font-black transition-all uppercase tracking-tight border bg-indigo-600 hover:bg-indigo-700 border-indigo-600 text-white shadow-xs flex items-center gap-1.5 hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
+            title="Adicionar produtos e editar a categoria de todos de uma vez"
+          >
+            <FolderEdit size={14} />
+            <span>Editar Categorias</span>
+            {selectedProductIds.length > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full bg-white text-indigo-700 text-[10px] font-black">
+                {selectedProductIds.length}
+              </span>
+            )}
+          </button>
         </div>
 
         <div className="text-xs font-bold text-slate-500 dark:text-slate-400 whitespace-nowrap ml-auto">
@@ -417,6 +437,15 @@ export const StockToolbar: React.FC<StockToolbarProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onOpenBulkCategoryModal}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold uppercase transition-all shadow-2xs cursor-pointer"
+            >
+              <FolderEdit size={14} />
+              Editar Categoria
+            </button>
+
             <button
               type="button"
               onClick={onOpenMassPriceUpdate}

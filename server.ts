@@ -2976,6 +2976,44 @@ async function startServer() {
       res.status(500).json({ error: err.message });
     }
   });
+
+  app.post("/api/products/mass-category-update", authenticateToken, (req, res) => {
+    try {
+      const { category, productIds } = req.body;
+      const userId = req.user!.id;
+
+      if (!Array.isArray(productIds) || productIds.length === 0) {
+        return res.status(400).json({ error: "Selecione pelo menos um produto para alterar a categoria." });
+      }
+
+      const cleanCategory = typeof category === 'string' ? category.trim() : '';
+      const validIds = productIds.map((id: any) => Number(id)).filter((id: number) => !isNaN(id) && id > 0);
+
+      if (validIds.length === 0) {
+        return res.status(400).json({ error: "Nenhum ID de produto válido informado." });
+      }
+
+      const updateStmt = db.prepare("UPDATE products SET category = ? WHERE id = ? AND user_id = ?");
+      const runBatch = db.transaction((ids: number[], cat: string) => {
+        let updatedCount = 0;
+        for (const id of ids) {
+          const info = updateStmt.run(cat, id, userId);
+          updatedCount += info.changes;
+        }
+        return updatedCount;
+      });
+
+      const updatedCount = runBatch(validIds, cleanCategory);
+      try {
+        catalogService.invalidateCache();
+      } catch {}
+
+      res.json({ success: true, updatedCount, category: cleanCategory });
+    } catch (err: any) {
+      console.error('ERRO AO ATUALIZAR CATEGORIA EM MASSA:', err);
+      res.status(500).json({ error: err.message });
+    }
+  });
   app.delete("/api/products/:id", authenticateToken, (req, res) => {
     db.prepare("DELETE FROM products WHERE id = ? AND user_id = ?").run(req.params.id, req.user!.id);
     res.json({ success: true });

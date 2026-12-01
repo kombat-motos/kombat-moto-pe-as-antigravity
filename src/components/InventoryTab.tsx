@@ -5,6 +5,7 @@ import { StockToolbar, AdvancedFiltersState } from './stock/StockToolbar';
 import { StockListView } from './stock/StockListView';
 import { StockCardView } from './stock/StockCardView';
 import { ProductDetailsDrawer } from './stock/ProductDetailsDrawer';
+import { BulkCategoryModal } from './stock/BulkCategoryModal';
 
 interface InventoryTabProps {
   products: Product[];
@@ -134,6 +135,7 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
   
   // Ficha Completa do Produto (Drawer)
   const [drawerProduct, setDrawerProduct] = useState<Product | null>(null);
+  const [isBulkCategoryModalOpen, setIsBulkCategoryModalOpen] = useState(false);
 
   // Filtros Avançados
   const [advancedFilters, setAdvancedFilters] = useState<AdvancedFiltersState>({
@@ -246,6 +248,9 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
           case 'NO_LOCATION':
             if (p.location && p.location.trim()) return false;
             break;
+          case 'NO_CATEGORY':
+            if (p.category && p.category.trim()) return false;
+            break;
           case 'ALL':
           default:
             break;
@@ -301,6 +306,9 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
           break;
         case 'NO_LOCATION':
           if (p.location && p.location.trim()) continue;
+          break;
+        case 'NO_CATEGORY':
+          if (p.category && p.category.trim()) continue;
           break;
         case 'ALL':
         default:
@@ -475,6 +483,7 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
         onOpenMassPriceUpdate={() => setIsMassUpdateModalOpen(true)}
         onOpenMassCreditUpdate={() => setIsMassCreditUpdateModalOpen(true)}
         onOpenMassWholesaleUpdate={setIsMassWholesaleUpdateModalOpen ? () => setIsMassWholesaleUpdateModalOpen(true) : undefined}
+        onOpenBulkCategoryModal={() => setIsBulkCategoryModalOpen(true)}
         onAddNewProduct={onAddProduct}
         selectedProductIds={selectedProductIds}
         onClearSelection={() => setSelectedProductIds([])}
@@ -527,6 +536,18 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
           formatBRL={formatBRL}
         />
       )}
+      {/* ── 5. Modal de Organização e Edição de Categorias em Massa ── */}
+      <BulkCategoryModal
+        isOpen={isBulkCategoryModalOpen}
+        onClose={() => setIsBulkCategoryModalOpen(false)}
+        products={products}
+        initialSelectedIds={selectedProductIds}
+        availableCategories={availableCategories}
+        onSuccess={() => {
+          setSelectedProductIds([]);
+          fetchData();
+        }}
+      />
     </div>
   );
 };

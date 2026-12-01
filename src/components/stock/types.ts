@@ -34,7 +34,8 @@ export type QuickFilterType =
   | 'OUT_OF_STOCK'
   | 'NO_IMAGE'
   | 'NO_EAN'
-  | 'NO_LOCATION';
+  | 'NO_LOCATION'
+  | 'NO_CATEGORY';
 
 export type SortField = 'description' | 'sku' | 'brand' | 'stock' | 'sale_price' | 'location';
 export type SortDirection = 'asc' | 'desc';
