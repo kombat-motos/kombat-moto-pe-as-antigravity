@@ -3150,6 +3150,7 @@ async function startServer() {
             const vStock = Number(v.stock) || 0;
             const vMinStock = Number(v.min_stock) || 0;
             const vComb = typeof v.attribute_combination === 'object' ? JSON.stringify(v.attribute_combination) : (v.attribute_combination || '{}');
+            const vImageUrl = sanitizeProductImage(v.image_url);
 
             if (v.id && existingVariantIds.has(v.id)) {
               submittedVariantIds.add(v.id);
@@ -3157,7 +3158,7 @@ async function startServer() {
                 v.sku || null, v.barcode || null, v.original_code || null, v.alt_code || null,
                 vCost, vSale, vCredit, vWholesale, vStock, vMinStock,
                 v.location || null, v.sector || null, v.shelf || null,
-                v.image_url || null, v.status || 'Ativo', vComb,
+                vImageUrl, v.status || 'Ativo', vComb,
                 v.id, productId
               );
             } else {
@@ -3165,7 +3166,7 @@ async function startServer() {
                 productId, userId, v.sku || null, v.barcode || null, v.original_code || null, v.alt_code || null,
                 vCost, vSale, vCredit, vWholesale, vStock, vMinStock,
                 v.location || null, v.sector || null, v.shelf || null,
-                v.image_url || null, v.status || 'Ativo', vComb
+                vImageUrl, v.status || 'Ativo', vComb
               );
               const newVarId = parseInt(resVar.lastInsertRowid.toString());
               if (vStock > 0) {

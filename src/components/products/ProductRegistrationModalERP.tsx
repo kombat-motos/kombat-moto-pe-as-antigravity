@@ -208,6 +208,121 @@ export const ProductRegistrationModalERP: React.FC<ProductRegistrationModalERPPr
   // Variações Geradas
   const [variants, setVariants] = useState<ProductVariant[]>([]);
 
+  // Upload de Fotos (Galeria)
+  const [uploadingSlot, setUploadingSlot] = useState<string | null>(null);
+  const [dragOverSlot, setDragOverSlot] = useState<string | null>(null);
+  const photoInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const multiPhotoInputRef = useRef<HTMLInputElement | null>(null);
+
+  const PHOTO_SLOTS = [
+    { key: 'image_url', label: 'Foto Principal' },
+    { key: 'image_url2', label: 'Foto 2 (Ângulo)' },
+    { key: 'image_url3', label: 'Foto 3 (Detalhe)' },
+    { key: 'image_url4', label: 'Foto 4 (Embalagem)' }
+  ] as const;
+
+  const compressImageFile = (file: File, maxWidth = 1000, maxHeight = 1000, quality = 0.82): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        const dataUrl = event.target?.result as string;
+        if (!dataUrl) {
+          reject(new Error('Não foi possível ler o arquivo de imagem.'));
+          return;
+        }
+        const img = new Image();
+        img.onload = () => {
+          try {
+            let { width, height } = img;
+            if (width > maxWidth || height > maxHeight) {
+              const ratio = Math.min(maxWidth / width, maxHeight / height);
+              width = Math.round(width * ratio);
+              height = Math.round(height * ratio);
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) {
+              resolve(dataUrl);
+              return;
+            }
+            ctx.drawImage(img, 0, 0, width, height);
+            const outputType = file.type === 'image/png' || file.type === 'image/webp' ? 'image/webp' : 'image/jpeg';
+            const compressed = canvas.toDataURL(outputType, quality);
+            resolve(compressed.length < dataUrl.length ? compressed : dataUrl);
+          } catch {
+            resolve(dataUrl);
+          }
+        };
+        img.onerror = () => resolve(dataUrl);
+        img.src = dataUrl;
+      };
+      reader.onerror = () => reject(new Error('Erro ao ler arquivo de imagem.'));
+      reader.readAsDataURL(file);
+    });
+  };
+
+  const handlePhotoFileSelected = async (slotKey: string, file?: File | null) => {
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      alert('Selecione um arquivo de imagem válido (JPG, PNG, WEBP, etc.).');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      alert('A imagem selecionada é muito grande. O limite máximo é de 10MB.');
+      return;
+    }
+    setUploadingSlot(slotKey);
+    try {
+      const compressedDataUrl = await compressImageFile(file);
+      setFormData(prev => ({ ...prev, [slotKey]: compressedDataUrl }));
+      setHasUnsavedChanges(true);
+    } catch (err) {
+      console.error('Erro ao processar foto:', err);
+      alert('Não foi possível carregar a imagem selecionada.');
+    } finally {
+      setUploadingSlot(null);
+      if (photoInputRefs.current[slotKey]) {
+        photoInputRefs.current[slotKey]!.value = '';
+      }
+    }
+  };
+
+  const handleMultiplePhotosSelected = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const validFiles = Array.from(files).filter(f => f.type.startsWith('image/'));
+    if (validFiles.length === 0) {
+      alert('Selecione arquivos de imagem válidos.');
+      return;
+    }
+    const emptySlots = PHOTO_SLOTS.filter(s => !(formData as any)[s.key]).map(s => s.key);
+    const targetSlots = emptySlots.length > 0 ? emptySlots : PHOTO_SLOTS.map(s => s.key);
+    const filesToProcess = validFiles.slice(0, targetSlots.length);
+
+    setUploadingSlot('multi');
+    try {
+      const updates: Record<string, string> = {};
+      for (let i = 0; i < filesToProcess.length; i++) {
+        const file = filesToProcess[i];
+        if (file.size > 10 * 1024 * 1024) continue;
+        updates[targetSlots[i]] = await compressImageFile(file);
+      }
+      if (Object.keys(updates).length > 0) {
+        setFormData(prev => ({ ...prev, ...updates }));
+        setHasUnsavedChanges(true);
+      }
+    } catch (err) {
+      console.error('Erro ao processar múltiplas fotos:', err);
+      alert('Erro ao carregar uma ou mais imagens.');
+    } finally {
+      setUploadingSlot(null);
+      if (multiPhotoInputRef.current) {
+        multiPhotoInputRef.current.value = '';
+      }
+    }
+  };
+
   // Aplicações Estruturadas
   const [applications, setApplications] = useState<ProductApplication[]>([]);
   const [newApp, setNewApp] = useState<ProductApplication>({
@@ -926,7 +1041,15 @@ export const ProductRegistrationModalERP: React.FC<ProductRegistrationModalERPPr
               { id: 'precos', label: 'Preços & Margem', icon: DollarSign, badge: formData.sale_price ? 'OK' : null },
               { id: 'estoque', label: 'Estoque & Local', icon: Sliders, badge: totalStock > 0 ? `${totalStock} un.` : null },
               { id: 'aplicacoes', label: 'Aplicações (Motos)', icon: Wrench, badge: applications.length > 0 ? `${applications.length}` : null },
-              { id: 'fotos', label: 'Galeria & Fotos', icon: ImageIcon, badge: formData.image_url ? '1+' : null },
+              {
+                id: 'fotos',
+                label: 'Galeria & Fotos',
+                icon: ImageIcon,
+                badge: (() => {
+                  const count = [formData.image_url, formData.image_url2, formData.image_url3, formData.image_url4].filter(Boolean).length;
+                  return count > 0 ? `${count}/4` : null;
+                })()
+              },
               { id: 'fornecedores', label: 'Fornecedores', icon: Truck, badge: suppliers.length > 0 ? `${suppliers.length}` : null },
               { id: 'fiscal', label: 'Dados Fiscais', icon: FileText, badge: formData.ncm ? 'OK' : null },
               { id: 'historico', label: 'Histórico', icon: History, badge: movements.length > 0 ? `${movements.length}` : null }
@@ -1979,62 +2102,160 @@ export const ProductRegistrationModalERP: React.FC<ProductRegistrationModalERPPr
             {/* ABA: FOTOS & GALERIA */}
             {activeTab === 'fotos' && (
               <div className="space-y-6 max-w-4xl">
-                <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+                <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800">
                   <div>
                     <h2 className="text-base font-bold text-white flex items-center gap-2">
                       <ImageIcon size={18} className="text-rose-500" />
                       Fotografias do Produto
                     </h2>
                     <p className="text-xs text-slate-400">
-                      Até 4 fotos de alta resolução para exibição no catálogo, PDV e etiquetas
+                      Até 4 fotos de alta resolução — faça upload do computador/celular, arraste ou cole a URL da imagem
                     </p>
+                  </div>
+                  <div>
+                    <input
+                      ref={multiPhotoInputRef}
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      className="hidden"
+                      onChange={e => handleMultiplePhotosSelected(e.target.files)}
+                    />
+                    <button
+                      type="button"
+                      disabled={uploadingSlot === 'multi'}
+                      onClick={() => multiPhotoInputRef.current?.click()}
+                      className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-white text-xs font-bold shadow-lg shadow-rose-950/40 transition-all cursor-pointer"
+                    >
+                      {uploadingSlot === 'multi' ? (
+                        <RefreshCw size={14} className="animate-spin" />
+                      ) : (
+                        <Upload size={14} />
+                      )}
+                      Enviar várias fotos
+                    </button>
                   </div>
                 </div>
 
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                  {[
-                    { key: 'image_url', label: 'Foto Principal' },
-                    { key: 'image_url2', label: 'Foto 2 (Ângulo)' },
-                    { key: 'image_url3', label: 'Foto 3 (Detalhe)' },
-                    { key: 'image_url4', label: 'Foto 4 (Embalagem)' }
-                  ].map(slot => {
-                    const currentImg = (formData as any)[slot.key];
+                  {PHOTO_SLOTS.map(slot => {
+                    const currentImg: string = (formData as any)[slot.key] || '';
+                    const isLocalUpload = currentImg.startsWith('data:');
+                    const isUploading = uploadingSlot === slot.key;
+                    const isDragOver = dragOverSlot === slot.key;
+
                     return (
                       <div key={slot.key} className="space-y-2">
-                        <label className="block text-xs font-bold text-slate-300">{slot.label}</label>
-                        <div className="relative aspect-square rounded-2xl bg-slate-900 border-2 border-dashed border-slate-700 overflow-hidden flex flex-col items-center justify-center group hover:border-rose-500 transition-all">
-                          {currentImg ? (
+                        <div className="flex items-center justify-between">
+                          <label className="block text-xs font-bold text-slate-300">{slot.label}</label>
+                          {isLocalUpload && (
+                            <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 text-[9px] font-bold">
+                              Upload pronto
+                            </span>
+                          )}
+                        </div>
+
+                        <input
+                          ref={el => { photoInputRefs.current[slot.key] = el; }}
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          onChange={e => handlePhotoFileSelected(slot.key, e.target.files?.[0])}
+                        />
+
+                        <div
+                          onClick={() => {
+                            if (!isUploading) photoInputRefs.current[slot.key]?.click();
+                          }}
+                          onDragOver={e => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            if (dragOverSlot !== slot.key) setDragOverSlot(slot.key);
+                          }}
+                          onDragLeave={e => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            if (dragOverSlot === slot.key) setDragOverSlot(null);
+                          }}
+                          onDrop={e => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setDragOverSlot(null);
+                            const droppedFile = e.dataTransfer.files?.[0];
+                            if (droppedFile) handlePhotoFileSelected(slot.key, droppedFile);
+                          }}
+                          title="Clique ou arraste uma imagem para fazer upload"
+                          className={`relative aspect-square rounded-2xl border-2 border-dashed overflow-hidden flex flex-col items-center justify-center group transition-all cursor-pointer ${
+                            isDragOver
+                              ? 'bg-rose-500/15 border-rose-500 scale-[1.01]'
+                              : currentImg
+                              ? 'bg-slate-900 border-slate-700 hover:border-rose-500'
+                              : 'bg-slate-900 border-slate-700 hover:border-rose-500 hover:bg-slate-900/80'
+                          }`}
+                        >
+                          {isUploading ? (
+                            <div className="text-center p-3">
+                              <RefreshCw size={24} className="mx-auto text-rose-500 animate-spin mb-1.5" />
+                              <span className="text-[10px] font-semibold text-slate-300 block">Processando...</span>
+                            </div>
+                          ) : currentImg ? (
                             <>
                               <img
                                 src={currentImg}
                                 alt={slot.label}
                                 className="w-full h-full object-contain p-2"
                               />
+                              <div className="absolute inset-0 bg-black/55 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                                <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900/90 border border-slate-600 text-[11px] font-bold text-white">
+                                  <Upload size={12} className="text-rose-400" />
+                                  Trocar foto
+                                </span>
+                              </div>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setFormData({ ...formData, [slot.key]: '' });
+                                title="Remover foto"
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  setFormData(prev => ({ ...prev, [slot.key]: '' }));
                                   setHasUnsavedChanges(true);
                                 }}
-                                className="absolute top-2 right-2 p-1.5 bg-black/70 hover:bg-rose-600 text-white rounded-full transition-all cursor-pointer"
+                                className="absolute top-2 right-2 z-10 p-1.5 bg-black/75 hover:bg-rose-600 text-white rounded-full transition-all cursor-pointer"
                               >
                                 <X size={12} />
                               </button>
                             </>
                           ) : (
                             <div className="text-center p-3">
-                              <ImageIcon size={28} className="mx-auto text-slate-600 mb-1" />
-                              <span className="text-[10px] text-slate-400">Sem imagem</span>
+                              <div className="w-10 h-10 mx-auto mb-2 rounded-xl bg-slate-800/80 group-hover:bg-rose-500/20 flex items-center justify-center transition-colors">
+                                <Upload size={18} className="text-slate-400 group-hover:text-rose-400 transition-colors" />
+                              </div>
+                              <span className="text-[11px] font-semibold text-slate-300 group-hover:text-white block">
+                                Enviar foto
+                              </span>
+                              <span className="text-[10px] text-slate-500 block mt-0.5">
+                                Clique ou arraste
+                              </span>
                             </div>
                           )}
                         </div>
+
+                        <button
+                          type="button"
+                          disabled={isUploading}
+                          onClick={() => photoInputRefs.current[slot.key]?.click()}
+                          className="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 bg-slate-800/80 hover:bg-rose-600/20 border border-slate-700 hover:border-rose-500/60 rounded-lg text-[11px] font-semibold text-slate-200 hover:text-rose-300 transition-all cursor-pointer disabled:opacity-50"
+                        >
+                          <Upload size={12} />
+                          {currentImg ? 'Trocar arquivo' : 'Fazer upload'}
+                        </button>
+
                         <input
                           type="text"
-                          placeholder="Cole a URL da imagem..."
-                          className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-xs text-white outline-none focus:border-rose-500"
-                          value={currentImg || ''}
+                          placeholder={isLocalUpload ? 'Foto enviada (ou cole URL...)' : 'Cole a URL da imagem...'}
+                          className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-xs text-white outline-none focus:border-rose-500 placeholder:text-slate-500"
+                          value={isLocalUpload ? '' : currentImg}
                           onChange={e => {
-                            setFormData({ ...formData, [slot.key]: e.target.value });
+                            setFormData(prev => ({ ...prev, [slot.key]: e.target.value }));
                             setHasUnsavedChanges(true);
                           }}
                         />
