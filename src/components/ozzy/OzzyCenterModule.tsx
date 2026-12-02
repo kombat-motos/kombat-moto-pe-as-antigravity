@@ -385,6 +385,7 @@ export const OzzyCenterModule: React.FC = () => {
         {menu === 'chat' && (
           <OzzyChatPanel
             initialConversationId={openConvId}
+            onQueryCompleted={loadOverview}
             onTeachCorrection={txt => {
               setTeachText(`Corrigir esta informação: ${txt.slice(0, 180)}`);
               setMenu('teach');

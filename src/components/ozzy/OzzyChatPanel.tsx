@@ -11,6 +11,7 @@ import { OzzyAvatar } from './OzzyMascotBadge';
 interface OzzyChatPanelProps {
   onTeachCorrection: (prefillText: string) => void;
   initialConversationId?: string | null;
+  onQueryCompleted?: () => void;
 }
 
 const SUGGESTED_QUESTIONS = [
@@ -131,7 +132,8 @@ export const OzzyStructuredDataView: React.FC<{
 
 export const OzzyChatPanel: React.FC<OzzyChatPanelProps> = ({
   onTeachCorrection,
-  initialConversationId = null
+  initialConversationId = null,
+  onQueryCompleted
 }) => {
   const [conversations, setConversations] = useState<any[]>([]);
   const [convSearch, setConvSearch] = useState('');
@@ -236,10 +238,13 @@ export const OzzyChatPanel: React.FC<OzzyChatPanelProps> = ({
           structured_data: data.structured_data,
           knowledge_used: data.knowledge_used || [],
           modules_consulted: data.modules_consulted || [],
-          action_proposal: data.action_proposal || null
+          action_proposal: data.action_proposal || null,
+          metrics: data.metrics || null
         }
       ]);
       loadConversations();
+      onQueryCompleted?.();
+      window.dispatchEvent(new CustomEvent('ozzy:usage-updated'));
     } catch (err: any) {
       setMessages(prev => [
         ...prev,
@@ -448,12 +453,25 @@ export const OzzyChatPanel: React.FC<OzzyChatPanelProps> = ({
                     </div>
                   )}
 
-                  {/* Rodapé da resposta da Ozzy: fontes + copiar + avaliação/correção */}
+                  {/* Rodapé da resposta da Ozzy: fontes + telemetria em tempo real + copiar + avaliação */}
                   {m.role !== 'user' && (
                     <div className="pt-2 border-t border-zinc-800/80 flex flex-wrap items-center justify-between gap-2 text-[10px]">
                       <div className="flex flex-wrap items-center gap-1.5 text-zinc-500">
                         {m.modules_consulted?.length > 0 && (
                           <span>Consultado: <strong className="text-zinc-300">{m.modules_consulted.join(', ')}</strong></span>
+                        )}
+                        {m.metrics && (
+                          <span className={`px-1.5 py-0.5 rounded font-bold ${
+                            m.metrics.resolved_locally || m.metrics.cache_hit
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : 'bg-zinc-800 text-zinc-300'
+                          }`}>
+                            {m.metrics.processing_mode === 'LOCAL_ZERO_API'
+                              ? `Zero-API · 0 tokens · ${m.metrics.response_time_ms}ms`
+                              : m.metrics.processing_mode === 'CACHE'
+                              ? `Cache · 0 tokens · ${m.metrics.response_time_ms}ms`
+                              : `${m.metrics.processing_mode} · ${m.metrics.total_tokens} tok (ent:${m.metrics.input_tokens}/sai:${m.metrics.output_tokens}${m.metrics.cached_tokens > 0 ? `/cache:${m.metrics.cached_tokens}` : ''}) · R$ ${Number(m.metrics.cost_brl || 0).toFixed(4)} · ${m.metrics.response_time_ms}ms`}
+                          </span>
                         )}
                       </div>
                       <div className="flex flex-wrap items-center gap-1">

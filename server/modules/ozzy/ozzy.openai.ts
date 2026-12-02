@@ -150,11 +150,16 @@ export function estimateCallCost(
   modelId: string,
   inputTokens: number,
   outputTokens: number,
-  usdToBrlRate = 5.80
+  usdToBrlRate = 5.80,
+  cachedTokens = 0
 ): { costUsd: number; costBrl: number } {
   const pricing = getModelPricingUSDPer1M(modelId);
+  const safeCached = Math.min(Math.max(0, cachedTokens), Math.max(0, inputTokens));
+  const billableInput = Math.max(0, inputTokens - safeCached);
+  // OpenAI Prompt Cache aplica 75% de desconto nos tokens em cache (25% do valor de entrada)
   const costUsd =
-    (Math.max(0, inputTokens) / 1_000_000) * pricing.input +
+    (billableInput / 1_000_000) * pricing.input +
+    (safeCached / 1_000_000) * (pricing.input * 0.25) +
     (Math.max(0, outputTokens) / 1_000_000) * pricing.output;
   const roundedUsd = Math.round(costUsd * 1_000_000) / 1_000_000;
   const roundedBrl = Math.round(costUsd * (usdToBrlRate > 0 ? usdToBrlRate : 5.80) * 10_000) / 10_000;
@@ -267,6 +272,7 @@ export function buildOzzyOpenAITools(opts: {
   mode: 'ADMIN' | 'VIRTUAL';
   canSeeFinancials: boolean;
   canSeeCosts: boolean;
+  domains?: string[];
 }): any[] {
   if (opts.mode === 'VIRTUAL') {
     return [
@@ -437,6 +443,39 @@ export function buildOzzyOpenAITools(opts: {
         strict: true
       }
     );
+  }
+
+  // Filtragem seletiva por domínio: envia à OpenAI apenas as ferramentas relevantes à pergunta
+  if (opts.domains && opts.domains.length > 0 && !opts.domains.includes('geral')) {
+    const allowed = new Set<string>();
+    for (const d of opts.domains) {
+      if (d === 'estoque' || d === 'fornecedores') {
+        allowed.add('consultar_estoque_pecas');
+        allowed.add('consultar_produtos_mais_vendidos');
+        allowed.add('consultar_reposicao_e_sugestao_compras');
+      }
+      if (d === 'vendas') {
+        allowed.add('consultar_historico_vendas');
+        allowed.add('consultar_faturamento_diario_e_mensal');
+        allowed.add('consultar_produtos_mais_vendidos');
+      }
+      if (d === 'financeiro') {
+        allowed.add('consultar_faturamento_diario_e_mensal');
+        allowed.add('consultar_contas_pagar_e_receber');
+        allowed.add('consultar_clientes_inadimplentes');
+        allowed.add('gerar_relatorio_financeiro_executivo');
+      }
+      if (d === 'clientes') {
+        allowed.add('consultar_clientes_inadimplentes');
+        allowed.add('consultar_historico_vendas');
+      }
+      if (d === 'os' || d === 'oficina' || d === 'agendamentos') {
+        allowed.add('consultar_ordens_de_servico_e_patio');
+        allowed.add('consultar_historico_vendas');
+      }
+    }
+    const filtered = tools.filter(t => allowed.has(t.name));
+    if (filtered.length > 0) return filtered;
   }
 
   return tools;
@@ -1019,8 +1058,36 @@ export function executeOzzyOpenAITool(params: {
 }
 
 /**
+ * Compacta o retorno JSON de uma ferramenta antes de enviar à OpenAI (evita arrays gigantes e economiza 60-80% de tokens).
+ * A interface continua recebendo os dados completos em `artifact.structuredData`.
+ */
+export function compactToolOutputForModel(output: any, maxArrayItems = 10): string {
+  const shrink = (val: any, depth = 0): any => {
+    if (val === null || val === undefined) return val;
+    if (Array.isArray(val)) {
+      const sliced = val.slice(0, maxArrayItems).map(item => shrink(item, depth + 1));
+      if (val.length > maxArrayItems) {
+        return { itens_exibidos: sliced, total_real_registros: val.length, nota: 'Lista completa já exibida na tabela da interface.' };
+      }
+      return sliced;
+    }
+    if (typeof val === 'object' && depth < 4) {
+      const out: Record<string, any> = {};
+      for (const [k, v] of Object.entries(val)) {
+        if (v === undefined || v === null || v === '') continue;
+        out[k] = shrink(v, depth + 1);
+      }
+      return out;
+    }
+    return val;
+  };
+  const json = JSON.stringify(shrink(output));
+  return json.length > 3600 ? json.slice(0, 3600) + '..."}' : json;
+}
+
+/**
  * Executa uma rodada completa na Responses API oficial da OpenAI (`client.responses.create`),
- * resolvendo automaticamente chamadas de funções (tools) com dados reais do banco SQLite.
+ * com orçamento de tokens, seleção de ferramentas por domínio, histórico enxuto e leitura de cached_tokens.
  */
 export async function runOpenAIResponsesTurn(params: {
   apiKey: string;
@@ -1034,30 +1101,38 @@ export async function runOpenAIResponsesTurn(params: {
   canSeeFinancials: boolean;
   canSeeCosts: boolean;
   dryRun?: boolean;
+  domains?: string[];
+  maxOutputTokens?: number;
+  maxHistoryMessages?: number;
+  maxToolIterations?: number;
+  promptCacheKey?: string;
 }): Promise<{
   reply: string;
   modelUsed: string;
   inputTokens: number;
   outputTokens: number;
+  cachedTokens: number;
   totalTokens: number;
   modulesConsulted: string[];
   structuredData: any;
   actionProposal: ToolExecutionArtifact['actionProposal'] | null;
 }> {
-  const client = new OpenAI({ apiKey: params.apiKey, timeout: 45_000, maxRetries: 1 });
+  const client = new OpenAI({ apiKey: params.apiKey, timeout: 45_000, maxRetries: 0 });
   const tools = buildOzzyOpenAITools({
     mode: params.mode,
     canSeeFinancials: params.canSeeFinancials,
-    canSeeCosts: params.canSeeCosts
+    canSeeCosts: params.canSeeCosts,
+    domains: params.domains
   });
 
+  const maxHist = Math.max(0, Math.min(6, params.maxHistoryMessages ?? 2));
   const inputItems: any[] = [];
-  if (params.conversationHistory && params.conversationHistory.length > 0) {
-    for (const h of params.conversationHistory.slice(-8)) {
+  if (params.conversationHistory && params.conversationHistory.length > 0 && maxHist > 0) {
+    for (const h of params.conversationHistory.slice(-maxHist)) {
       if (!h.content) continue;
       inputItems.push({
         role: h.role,
-        content: String(h.content).slice(0, 2000)
+        content: String(h.content).slice(0, 450)
       });
     }
   }
@@ -1068,23 +1143,32 @@ export async function runOpenAIResponsesTurn(params: {
 
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
+  let totalCachedTokens = 0;
   const modulesSet = new Set<string>();
   let latestStructuredData: any = null;
   let latestActionProposal: ToolExecutionArtifact['actionProposal'] | null = null;
 
-  let response = await client.responses.create({
+  const baseReq: any = {
     model: params.model,
     instructions: params.instructions,
     input: inputItems,
-    tools
-  });
+    tools,
+    max_output_tokens: params.maxOutputTokens || 450
+  };
+  if (params.promptCacheKey) {
+    baseReq.prompt_cache_key = params.promptCacheKey;
+  }
+
+  let response = await client.responses.create(baseReq);
 
   totalInputTokens += Number(response.usage?.input_tokens || 0);
   totalOutputTokens += Number(response.usage?.output_tokens || 0);
+  totalCachedTokens += Number((response.usage as any)?.input_tokens_details?.cached_tokens || 0);
 
-  // Loop de Function Calling na Responses API (máximo de 5 iterações para segurança de custo)
+  // Loop de Function Calling enxuto (padrão 2 iterações, máximo 3 no Modo Avançado)
+  const maxIter = Math.min(3, Math.max(1, params.maxToolIterations ?? 2));
   let iterations = 0;
-  while (iterations < 5) {
+  while (iterations < maxIter) {
     const functionCalls = (response.output || []).filter(
       (item: any) => item?.type === 'function_call'
     ) as Array<{ call_id: string; name: string; arguments: string }>;
@@ -1118,20 +1202,27 @@ export async function runOpenAIResponsesTurn(params: {
       toolOutputs.push({
         type: 'function_call_output',
         call_id: call.call_id,
-        output: JSON.stringify(exec.output)
+        output: compactToolOutputForModel(exec.output, 10)
       });
     }
 
-    response = await client.responses.create({
+    const followUpReq: any = {
       model: params.model,
       instructions: params.instructions,
       previous_response_id: response.id,
       input: toolOutputs,
-      tools
-    });
+      tools,
+      max_output_tokens: params.maxOutputTokens || 450
+    };
+    if (params.promptCacheKey) {
+      followUpReq.prompt_cache_key = params.promptCacheKey;
+    }
+
+    response = await client.responses.create(followUpReq);
 
     totalInputTokens += Number(response.usage?.input_tokens || 0);
     totalOutputTokens += Number(response.usage?.output_tokens || 0);
+    totalCachedTokens += Number((response.usage as any)?.input_tokens_details?.cached_tokens || 0);
   }
 
   const finalText =
@@ -1143,6 +1234,7 @@ export async function runOpenAIResponsesTurn(params: {
     modelUsed: response.model || params.model,
     inputTokens: totalInputTokens,
     outputTokens: totalOutputTokens,
+    cachedTokens: totalCachedTokens,
     totalTokens: totalInputTokens + totalOutputTokens,
     modulesConsulted: Array.from(modulesSet),
     structuredData: latestStructuredData,

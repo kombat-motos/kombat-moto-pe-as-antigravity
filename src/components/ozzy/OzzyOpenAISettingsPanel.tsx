@@ -23,11 +23,11 @@ export const OzzyOpenAISettingsPanel: React.FC<OzzyOpenAISettingsPanelProps> = (
   const [selectedModel, setSelectedModel] = useState('');
   const [availableModels, setAvailableModels] = useState<any[]>([]);
 
-  // Limites operacionais e financeiros
-  const [dailyLimit, setDailyLimit] = useState(300);
-  const [monthlyLimit, setMonthlyLimit] = useState(5000);
-  const [dailyBudgetUsd, setDailyBudgetUsd] = useState(5.0);
-  const [monthlyBudgetBrl, setMonthlyBudgetBrl] = useState(150.0);
+  // Limites operacionais e financeiros (padrões econômicos protegidos)
+  const [dailyLimit, setDailyLimit] = useState(100);
+  const [monthlyLimit, setMonthlyLimit] = useState(3000);
+  const [dailyBudgetUsd, setDailyBudgetUsd] = useState(0.25);
+  const [monthlyBudgetBrl, setMonthlyBudgetBrl] = useState(30.0);
   const [usdToBrlRate, setUsdToBrlRate] = useState(5.80);
 
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err' | 'warn'; text: string } | null>(null);
@@ -59,6 +59,11 @@ export const OzzyOpenAISettingsPanel: React.FC<OzzyOpenAISettingsPanelProps> = (
 
   useEffect(() => {
     loadConfig();
+    const handleUsageUpdated = () => {
+      loadConfig();
+    };
+    window.addEventListener('ozzy:usage-updated', handleUsageUpdated);
+    return () => window.removeEventListener('ozzy:usage-updated', handleUsageUpdated);
   }, [loadConfig]);
 
   const handleLoadModels = async () => {
@@ -620,6 +625,104 @@ export const OzzyOpenAISettingsPanel: React.FC<OzzyOpenAISettingsPanelProps> = (
             <Save size={14} /> Salvar Limites e Configurações
           </button>
         </div>
+      </div>
+
+      {/* PAINEL DE ECONOMIA E AUDITORIA EM TEMPO REAL (POR CONSULTA) */}
+      <div className="p-5 rounded-2xl bg-zinc-950 border border-zinc-800 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h4 className="text-xs font-black uppercase tracking-wider text-white flex items-center gap-2">
+            <Sparkles size={15} className="text-emerald-400" />
+            Painel de Economia &amp; Eficiência de Tokens (Atualização Automática)
+          </h4>
+          <button
+            type="button"
+            onClick={loadConfig}
+            className="text-[10px] font-bold text-zinc-400 hover:text-white flex items-center gap-1 cursor-pointer"
+          >
+            <RefreshCw size={11} /> Atualizar agora
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div className="p-3.5 rounded-xl bg-zinc-900 border border-zinc-800">
+            <span className="text-[10px] font-bold uppercase text-zinc-400 block">Média Tokens / API</span>
+            <strong className="text-lg font-black text-white mt-0.5 block">
+              {Number(usage?.economy?.avg_tokens_per_api_call || 0).toLocaleString('pt-BR')}
+            </strong>
+          </div>
+          <div className="p-3.5 rounded-xl bg-zinc-900 border border-zinc-800">
+            <span className="text-[10px] font-bold uppercase text-zinc-400 block">Tokens de Cache (Mês)</span>
+            <strong className="text-lg font-black text-sky-400 mt-0.5 block">
+              {Number(usage?.economy?.cached_tokens_month || 0).toLocaleString('pt-BR')}
+            </strong>
+          </div>
+          <div className="p-3.5 rounded-xl bg-zinc-900 border border-zinc-800">
+            <span className="text-[10px] font-bold uppercase text-zinc-400 block">Resolvidas Sem API</span>
+            <strong className="text-lg font-black text-emerald-400 mt-0.5 block">
+              {Number((usage?.economy?.local_zero_api_month || 0) + (usage?.economy?.cache_hits_month || 0))}
+              <span className="text-[10px] text-zinc-400 font-normal ml-1">
+                ({Number(usage?.economy?.local_zero_api_today || 0)} hoje)
+              </span>
+            </strong>
+          </div>
+          <div className="p-3.5 rounded-xl bg-zinc-900 border border-emerald-500/30">
+            <span className="text-[10px] font-bold uppercase text-emerald-300 block">Economia Estimada</span>
+            <strong className="text-lg font-black text-emerald-400 mt-0.5 block">
+              R$ {Number(usage?.economy?.estimated_savings_brl || 0).toFixed(4).replace('.', ',')}
+            </strong>
+          </div>
+        </div>
+
+        {/* Tabela das Últimas Consultas com Consumo Individual */}
+        {Array.isArray(usage?.economy?.recent_queries) && usage.economy.recent_queries.length > 0 && (
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 overflow-hidden">
+            <div className="px-3.5 py-2 bg-zinc-900 border-b border-zinc-800 text-[10px] font-black uppercase text-zinc-300">
+              Últimas Consultas — Tokens, Cache, Modo, Tempo e Custo Individual
+            </div>
+            <div className="overflow-x-auto max-h-64">
+              <table className="w-full text-[11px] text-left">
+                <thead className="bg-zinc-950 text-zinc-400 uppercase text-[9px] sticky top-0">
+                  <tr>
+                    <th className="p-2">Pergunta</th>
+                    <th className="p-2">Modo</th>
+                    <th className="p-2 text-right">Entrada</th>
+                    <th className="p-2 text-right">Saída</th>
+                    <th className="p-2 text-right">Cache</th>
+                    <th className="p-2 text-right">Custo (R$)</th>
+                    <th className="p-2 text-right">Tempo</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-zinc-800/70">
+                  {usage.economy.recent_queries.map((q: any) => (
+                    <tr key={q.id} className="hover:bg-zinc-900/60">
+                      <td className="p-2 text-zinc-200 max-w-[220px] truncate" title={q.question}>{q.question}</td>
+                      <td className="p-2">
+                        <span className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${
+                          q.processing_mode === 'LOCAL_ZERO_API' || q.processing_mode === 'CACHE'
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : q.processing_mode === 'AVANCADO'
+                            ? 'bg-purple-500/15 text-purple-300'
+                            : q.processing_mode === 'INTELIGENTE'
+                            ? 'bg-sky-500/15 text-sky-300'
+                            : 'bg-zinc-800 text-zinc-300'
+                        }`}>
+                          {q.processing_mode}
+                        </span>
+                      </td>
+                      <td className="p-2 text-right font-mono text-zinc-300">{q.input_tokens}</td>
+                      <td className="p-2 text-right font-mono text-zinc-300">{q.output_tokens}</td>
+                      <td className="p-2 text-right font-mono text-sky-400">{q.cached_tokens}</td>
+                      <td className="p-2 text-right font-mono text-emerald-400">
+                        R$ {Number(q.cost_brl || 0).toFixed(4).replace('.', ',')}
+                      </td>
+                      <td className="p-2 text-right font-mono text-zinc-400">{q.response_time_ms}ms</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* NÍVEIS DE ACESSO E REGRAS DE SEGURANÇA DO OZZY VIRTUAL */}

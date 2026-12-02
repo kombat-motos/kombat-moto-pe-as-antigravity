@@ -146,12 +146,12 @@ export function runOzzyMigration(db: Database.Database): OzzyMigrationReport {
     `CREATE TABLE IF NOT EXISTS ozzy_engine_config (
       user_id INTEGER PRIMARY KEY,
       provider TEXT DEFAULT 'openai',
-      model TEXT DEFAULT '',
-      monthly_limit INTEGER DEFAULT 5000,
-      daily_limit INTEGER DEFAULT 300,
-      daily_budget_usd REAL DEFAULT 5.0,
-      monthly_budget_usd REAL DEFAULT 30.0,
-      monthly_budget_brl REAL DEFAULT 150.0,
+      model TEXT DEFAULT 'gpt-4.1-mini',
+      monthly_limit INTEGER DEFAULT 3000,
+      daily_limit INTEGER DEFAULT 100,
+      daily_budget_usd REAL DEFAULT 0.25,
+      monthly_budget_usd REAL DEFAULT 5.17,
+      monthly_budget_brl REAL DEFAULT 30.0,
       usd_to_brl_rate REAL DEFAULT 5.80,
       encrypted_api_key TEXT,
       key_hint TEXT,
@@ -167,14 +167,34 @@ export function runOzzyMigration(db: Database.Database): OzzyMigrationReport {
       module_consulted TEXT,
       provider TEXT DEFAULT 'openai',
       model TEXT,
+      processing_mode TEXT DEFAULT 'ECONOMICO',
+      question_preview TEXT,
       input_tokens INTEGER DEFAULT 0,
       output_tokens INTEGER DEFAULT 0,
+      cached_tokens INTEGER DEFAULT 0,
       tokens_estimated INTEGER DEFAULT 0,
       estimated_cost_usd REAL DEFAULT 0,
       estimated_cost_brl REAL DEFAULT 0,
+      response_time_ms INTEGER DEFAULT 0,
+      cache_hit INTEGER DEFAULT 0,
+      resolved_locally INTEGER DEFAULT 0,
       success INTEGER DEFAULT 1,
       error_message TEXT,
       actor TEXT,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )`,
+    `CREATE TABLE IF NOT EXISTS ozzy_response_cache (
+      cache_key TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      user_role TEXT NOT NULL,
+      mode TEXT NOT NULL,
+      domain TEXT NOT NULL,
+      data_version TEXT NOT NULL,
+      reply TEXT NOT NULL,
+      structured_data_json TEXT,
+      modules_consulted_json TEXT,
+      processing_mode TEXT DEFAULT 'CACHE',
+      expires_at TEXT NOT NULL,
       created_at TEXT DEFAULT CURRENT_TIMESTAMP
     )`,
     `CREATE TABLE IF NOT EXISTS ozzy_action_proposals (
@@ -207,12 +227,12 @@ export function runOzzyMigration(db: Database.Database): OzzyMigrationReport {
     try { db.prepare(idx).run(); } catch {}
   }
 
-  // Colunas adicionais não-destrutivas para bancos já existentes (OpenAI + Controle Financeiro de IA)
+  // Colunas adicionais não-destrutivas para bancos já existentes (OpenAI + Controle Financeiro + Painel de Economia)
   const alterStmts = [
-    "ALTER TABLE ozzy_engine_config ADD COLUMN daily_limit INTEGER DEFAULT 300",
-    "ALTER TABLE ozzy_engine_config ADD COLUMN daily_budget_usd REAL DEFAULT 5.0",
-    "ALTER TABLE ozzy_engine_config ADD COLUMN monthly_budget_usd REAL DEFAULT 30.0",
-    "ALTER TABLE ozzy_engine_config ADD COLUMN monthly_budget_brl REAL DEFAULT 150.0",
+    "ALTER TABLE ozzy_engine_config ADD COLUMN daily_limit INTEGER DEFAULT 100",
+    "ALTER TABLE ozzy_engine_config ADD COLUMN daily_budget_usd REAL DEFAULT 0.25",
+    "ALTER TABLE ozzy_engine_config ADD COLUMN monthly_budget_usd REAL DEFAULT 5.17",
+    "ALTER TABLE ozzy_engine_config ADD COLUMN monthly_budget_brl REAL DEFAULT 30.0",
     "ALTER TABLE ozzy_engine_config ADD COLUMN usd_to_brl_rate REAL DEFAULT 5.80",
     "ALTER TABLE ozzy_engine_config ADD COLUMN encrypted_api_key TEXT",
     "ALTER TABLE ozzy_engine_config ADD COLUMN key_hint TEXT",
@@ -221,13 +241,22 @@ export function runOzzyMigration(db: Database.Database): OzzyMigrationReport {
     "ALTER TABLE ozzy_engine_config ADD COLUMN available_models_json TEXT DEFAULT '[]'",
     "ALTER TABLE ozzy_telemetry ADD COLUMN provider TEXT DEFAULT 'openai'",
     "ALTER TABLE ozzy_telemetry ADD COLUMN model TEXT",
+    "ALTER TABLE ozzy_telemetry ADD COLUMN processing_mode TEXT DEFAULT 'ECONOMICO'",
+    "ALTER TABLE ozzy_telemetry ADD COLUMN question_preview TEXT",
     "ALTER TABLE ozzy_telemetry ADD COLUMN input_tokens INTEGER DEFAULT 0",
     "ALTER TABLE ozzy_telemetry ADD COLUMN output_tokens INTEGER DEFAULT 0",
-    "ALTER TABLE ozzy_telemetry ADD COLUMN estimated_cost_usd REAL DEFAULT 0"
+    "ALTER TABLE ozzy_telemetry ADD COLUMN cached_tokens INTEGER DEFAULT 0",
+    "ALTER TABLE ozzy_telemetry ADD COLUMN estimated_cost_usd REAL DEFAULT 0",
+    "ALTER TABLE ozzy_telemetry ADD COLUMN response_time_ms INTEGER DEFAULT 0",
+    "ALTER TABLE ozzy_telemetry ADD COLUMN cache_hit INTEGER DEFAULT 0",
+    "ALTER TABLE ozzy_telemetry ADD COLUMN resolved_locally INTEGER DEFAULT 0"
   ];
   for (const stmt of alterStmts) {
     try { db.prepare(stmt).run(); } catch {}
   }
+  try {
+    db.prepare("CREATE INDEX IF NOT EXISTS idx_ozzy_cache_lookup ON ozzy_response_cache(user_id, user_role, domain)").run();
+  } catch {}
 
   // Migração NÃO DESTRUTIVA das instruções antigas (ai_instructions -> ozzy_knowledge)
   try {
