@@ -348,6 +348,305 @@ export class OzzyAnalyticsEngine {
   }
 
   /**
+   * Série diária de faturamento (para gráficos e relatórios financeiros).
+   */
+  getDailySalesSeries(userId: number, days = 14) {
+    const today = getTodayYMD();
+    const startDate = addDaysYMD(today, -(Math.max(1, days) - 1));
+    const rows = this.db.prepare(`
+      SELECT substr(date, 1, 10) as day,
+             COUNT(*) as sales_count,
+             COALESCE(SUM(total), 0) as gross_revenue,
+             COALESCE(SUM(CASE WHEN LOWER(COALESCE(payment_status, '')) IN ('pago', 'paga') THEN total ELSE 0 END), 0) as received_amount
+      FROM sales
+      WHERE user_id = ?
+        AND COALESCE(status, '') != 'Cancelado'
+        AND date(date) >= date(?)
+        AND date(date) <= date(?)
+      GROUP BY substr(date, 1, 10)
+      ORDER BY day ASC
+    `).all(userId, startDate, today) as any[];
+
+    const byDay = new Map<string, any>();
+    for (const r of rows) byDay.set(String(r.day), r);
+
+    const series: Array<{ date: string; label: string; sales_count: number; gross_revenue: number; received_amount: number }> = [];
+    for (let i = 0; i < days; i++) {
+      const d = addDaysYMD(startDate, i);
+      const found = byDay.get(d);
+      const parts = d.split('-');
+      series.push({
+        date: d,
+        label: `${parts[2]}/${parts[1]}`,
+        sales_count: Number(found?.sales_count || 0),
+        gross_revenue: roundCents(Number(found?.gross_revenue || 0)),
+        received_amount: roundCents(Number(found?.received_amount || 0))
+      });
+    }
+    return {
+      period: { startDate, endDate: today, days },
+      total_revenue: roundCents(series.reduce((a, b) => a + b.gross_revenue, 0)),
+      total_received: roundCents(series.reduce((a, b) => a + b.received_amount, 0)),
+      series
+    };
+  }
+
+  /**
+   * Série mensal de faturamento (últimos N meses).
+   */
+  getMonthlyRevenueSeries(userId: number, months = 6) {
+    const series: Array<{ month: string; gross_revenue: number; received_amount: number; sales_count: number }> = [];
+    for (let m = -(months - 1); m <= 0; m++) {
+      const b = getMonthBounds(m);
+      const s = this.getSalesSummary(userId, b.start, b.end);
+      series.push({
+        month: b.label,
+        gross_revenue: s.gross_revenue,
+        received_amount: s.received_amount,
+        sales_count: s.sales_count
+      });
+    }
+    return series;
+  }
+
+  /**
+   * Histórico detalhado de vendas e OS com filtro por cliente, período ou tipo.
+   */
+  getSalesHistory(userId: number, opts: { search?: string; startDate?: string; endDate?: string; onlyOS?: boolean; status?: string; limit?: number } = {}) {
+    const limit = Math.min(100, Math.max(1, Number(opts.limit || 25)));
+    let sql = `
+      SELECT s.id, s.date, COALESCE(c.name, s.customer_name, 'Cliente Balcão') as customer_name,
+             s.total, s.labor_value, s.payment_method, s.payment_status, s.status, s.is_os, s.moto_details, s.mechanic_name
+      FROM sales s
+      LEFT JOIN customers c ON c.id = s.customer_id
+      WHERE s.user_id = ? AND COALESCE(s.status, '') != 'Cancelado'
+    `;
+    const params: any[] = [userId];
+
+    if (opts.startDate) {
+      sql += " AND date(s.date) >= date(?)";
+      params.push(opts.startDate);
+    }
+    if (opts.endDate) {
+      sql += " AND date(s.date) <= date(?)";
+      params.push(opts.endDate);
+    }
+    if (opts.onlyOS) {
+      sql += " AND s.is_os = 1";
+    }
+    if (opts.status) {
+      sql += " AND LOWER(COALESCE(s.status, '')) LIKE ?";
+      params.push(`%${opts.status.toLowerCase()}%`);
+    }
+    if (opts.search && opts.search.trim()) {
+      const q = `%${opts.search.trim().toLowerCase()}%`;
+      sql += " AND (LOWER(COALESCE(c.name, s.customer_name, '')) LIKE ? OR LOWER(COALESCE(s.moto_details, '')) LIKE ? OR LOWER(CAST(s.id AS TEXT)) LIKE ?)";
+      params.push(q, q, q);
+    }
+
+    sql += " ORDER BY s.date DESC LIMIT ?";
+    params.push(limit);
+
+    const rows = this.db.prepare(sql).all(...params) as any[];
+    return rows.map(r => ({
+      id: r.id,
+      date: String(r.date || '').slice(0, 10),
+      customer_name: r.customer_name,
+      type: Number(r.is_os) === 1 ? 'Ordem de Serviço' : 'Venda PDV',
+      moto_details: r.moto_details || '',
+      mechanic_name: r.mechanic_name || '',
+      payment_method: r.payment_method || 'Não informado',
+      payment_status: r.payment_status || 'Pago',
+      status: r.status || 'Concluído',
+      total: roundCents(Number(r.total) || 0),
+      labor_value: roundCents(Number(r.labor_value) || 0)
+    }));
+  }
+
+  /**
+   * Busca parametrizada e segura de peças no estoque interno (para consulta de colaboradores).
+   * Oculta preço de custo se includeCost = false.
+   */
+  searchInventoryProducts(userId: number, opts: { query?: string; onlyLowStock?: boolean; includeCost?: boolean; limit?: number } = {}) {
+    const limit = Math.min(60, Math.max(1, Number(opts.limit || 25)));
+    let sql = `
+      SELECT id, description, sku, barcode, brand, category, application, location, distributor,
+             stock, COALESCE(min_stock, 3) as min_stock, purchase_price, sale_price
+      FROM products
+      WHERE user_id = ?
+    `;
+    const params: any[] = [userId];
+
+    if (opts.query && opts.query.trim()) {
+      const q = `%${opts.query.trim().toLowerCase()}%`;
+      sql += " AND (LOWER(description) LIKE ? OR LOWER(COALESCE(sku, '')) LIKE ? OR LOWER(COALESCE(brand, '')) LIKE ? OR LOWER(COALESCE(application, '')) LIKE ? OR LOWER(COALESCE(category, '')) LIKE ?)";
+      params.push(q, q, q, q, q);
+    }
+    if (opts.onlyLowStock) {
+      sql += " AND stock <= COALESCE(min_stock, 3)";
+    }
+    sql += " ORDER BY stock ASC, description ASC LIMIT ?";
+    params.push(limit);
+
+    const rows = this.db.prepare(sql).all(...params) as any[];
+    return rows.map(p => ({
+      id: p.id,
+      description: p.description,
+      sku: p.sku || `#${p.id}`,
+      brand: p.brand || '',
+      category: p.category || '',
+      application: p.application || '',
+      location: p.location || '',
+      stock: Number(p.stock) || 0,
+      min_stock: Number(p.min_stock) || 3,
+      sale_price: roundCents(Number(p.sale_price) || 0),
+      ...(opts.includeCost
+        ? {
+            purchase_price: roundCents(Number(p.purchase_price) || 0),
+            supplier: p.distributor || 'Não informado'
+          }
+        : {})
+    }));
+  }
+
+  /**
+   * Ranking real dos produtos mais vendidos no período informado.
+   */
+  getTopSellingProducts(userId: number, days = 60, limit = 15) {
+    const since = addDaysYMD(getTodayYMD(), -Math.max(1, days));
+    const sales = this.db.prepare(`
+      SELECT items FROM sales
+      WHERE user_id = ? AND COALESCE(status, '') != 'Cancelado' AND date(date) >= date(?)
+    `).all(userId, since) as any[];
+
+    const agg = new Map<string, { description: string; sku: string; qty_sold: number; revenue: number; current_stock: number }>();
+    const productsById = new Map<number, any>();
+    const productsByDesc = new Map<string, any>();
+    const allProds = this.db.prepare("SELECT id, description, sku, stock, sale_price FROM products WHERE user_id = ?").all(userId) as any[];
+    for (const p of allProds) {
+      productsById.set(Number(p.id), p);
+      productsByDesc.set(String(p.description || '').toLowerCase(), p);
+    }
+
+    for (const s of sales) {
+      try {
+        const items = typeof s.items === 'string' ? JSON.parse(s.items) : [];
+        if (!Array.isArray(items)) continue;
+        for (const it of items) {
+          const t = String(it?.type || '').toLowerCase();
+          if (t.includes('servi')) continue;
+          const qty = Number(it?.quantity) || 1;
+          const price = Number(it?.price ?? it?.unit_value ?? 0) || 0;
+          const total = Number(it?.total ?? price * qty) || 0;
+          const prod = (it?.product_id && productsById.get(Number(it.product_id))) || productsByDesc.get(String(it?.description || '').toLowerCase());
+          const key = prod ? `id:${prod.id}` : `desc:${String(it?.description || '').toUpperCase()}`;
+          const cur = agg.get(key) || {
+            description: prod?.description || String(it?.description || 'Item'),
+            sku: prod?.sku || (prod?.id ? `#${prod.id}` : '-'),
+            qty_sold: 0,
+            revenue: 0,
+            current_stock: prod ? Number(prod.stock || 0) : 0
+          };
+          cur.qty_sold += qty;
+          cur.revenue = roundCents(cur.revenue + total);
+          agg.set(key, cur);
+        }
+      } catch {}
+    }
+
+    return Array.from(agg.values())
+      .sort((a, b) => b.qty_sold - a.qty_sold || b.revenue - a.revenue)
+      .slice(0, limit);
+  }
+
+  /**
+   * Clientes inadimplentes consolidados (combinando tabela credit vencida + vendas pendentes vencidas).
+   */
+  getOverdueCustomersDetailed(userId: number) {
+    const today = getTodayYMD();
+    const byCust = new Map<string, { customer_id: any; customer_name: string; whatsapp: string; overdue_count: number; total_overdue: number; oldest_due_date: string }>();
+
+    // 1. Títulos na tabela credit vencidos e em aberto
+    try {
+      const creditRows = this.db.prepare(`
+        SELECT cr.id, cr.customer_id, COALESCE(c.name, 'Cliente') as customer_name,
+               COALESCE(c.whatsapp, c.phone, '') as whatsapp,
+               cr.original_value, COALESCE(cr.paid_value, 0) as paid_value,
+               cr.due_date, cr.status
+        FROM credit cr
+        LEFT JOIN customers c ON c.id = cr.customer_id
+        WHERE cr.user_id = ?
+          AND LOWER(COALESCE(cr.status, '')) NOT IN ('pago', 'paga', 'cancelado', 'estornado')
+          AND cr.due_date IS NOT NULL
+          AND substr(cr.due_date, 1, 10) < ?
+      `).all(userId, today) as any[];
+
+      for (const r of creditRows) {
+        const balance = roundCents(Math.max(0, (Number(r.original_value) || 0) - (Number(r.paid_value) || 0)));
+        if (balance <= 0) continue;
+        const key = r.customer_id ? `id:${r.customer_id}` : `name:${r.customer_name}`;
+        const due = String(r.due_date).slice(0, 10);
+        const cur = byCust.get(key) || {
+          customer_id: r.customer_id,
+          customer_name: r.customer_name,
+          whatsapp: r.whatsapp || '',
+          overdue_count: 0,
+          total_overdue: 0,
+          oldest_due_date: due
+        };
+        cur.overdue_count += 1;
+        cur.total_overdue = roundCents(cur.total_overdue + balance);
+        if (due < cur.oldest_due_date) cur.oldest_due_date = due;
+        byCust.set(key, cur);
+      }
+    } catch {}
+
+    // 2. Caso existam vendas pendentes sem registro correspondente em credit (mais antigas ou com due_date vencido)
+    try {
+      const cutoff30 = addDaysYMD(today, -30);
+      const salesOpen = this.db.prepare(`
+        SELECT s.id, s.customer_id, COALESCE(c.name, s.customer_name, 'Cliente') as customer_name,
+               COALESCE(c.whatsapp, c.phone, '') as whatsapp,
+               s.total, s.date, s.due_date
+        FROM sales s
+        LEFT JOIN customers c ON c.id = s.customer_id
+        WHERE s.user_id = ?
+          AND COALESCE(s.status, '') != 'Cancelado'
+          AND LOWER(COALESCE(s.payment_status, '')) NOT IN ('pago', 'paga')
+          AND NOT EXISTS (SELECT 1 FROM credit cr WHERE cr.sale_id = s.id)
+      `).all(userId) as any[];
+
+      for (const s of salesOpen) {
+        const refDue = s.due_date ? String(s.due_date).slice(0, 10) : '';
+        const saleDay = String(s.date || '').slice(0, 10);
+        const isLate = refDue ? refDue < today : (saleDay && saleDay <= cutoff30);
+        if (!isLate) continue;
+        const key = s.customer_id ? `id:${s.customer_id}` : `name:${s.customer_name}`;
+        const cur = byCust.get(key) || {
+          customer_id: s.customer_id,
+          customer_name: s.customer_name,
+          whatsapp: s.whatsapp || '',
+          overdue_count: 0,
+          total_overdue: 0,
+          oldest_due_date: refDue || saleDay
+        };
+        cur.overdue_count += 1;
+        cur.total_overdue = roundCents(cur.total_overdue + (Number(s.total) || 0));
+        const candDate = refDue || saleDay;
+        if (candDate && candDate < cur.oldest_due_date) cur.oldest_due_date = candDate;
+        byCust.set(key, cur);
+      }
+    } catch {}
+
+    const list = Array.from(byCust.values()).sort((a, b) => b.total_overdue - a.total_overdue);
+    return {
+      overdue_customers_count: list.length,
+      total_overdue_amount: roundCents(list.reduce((a, b) => a + b.total_overdue, 0)),
+      customers: list
+    };
+  }
+
+  /**
    * Consulta ESTRITAMENTE ISOLADA para Ozzy Virtual (atendimento ao cliente).
    * NUNCA retorna custos, margens, comissões ou dados de outros clientes.
    */

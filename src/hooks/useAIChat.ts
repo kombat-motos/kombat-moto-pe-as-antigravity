@@ -2,6 +2,8 @@ import { useState, useCallback } from 'react';
 import { AIMessageType, AIContext } from '../types/ai';
 
 const getAuthToken = () => {
+  const direct = localStorage.getItem('token');
+  if (direct) return direct;
   const tokenStr = localStorage.getItem('auth_token');
   if (tokenStr) {
     try {
@@ -57,7 +59,11 @@ export function useAIChat(initialContext: AIContext) {
           id: Date.now().toString() + '-ai',
           role: 'model',
           content: data.message,
-          created_at: new Date().toISOString()
+          created_at: new Date().toISOString(),
+          metadata: {
+            structured_data: data.structured_data || null,
+            modules_consulted: data.modules_consulted || []
+          }
         };
         setMessages(prev => [...prev, aiMessage]);
       } else {

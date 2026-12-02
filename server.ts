@@ -30,6 +30,8 @@ import { createServicesCenterRouter } from "./server/modules/services/services.r
 import { runOzzyMigration } from "./server/modules/ozzy/ozzy.migration.js";
 import { OzzyService } from "./server/modules/ozzy/ozzy.service.js";
 import { createOzzyRouter } from "./server/modules/ozzy/ozzy.routes.js";
+import OpenAI from "openai";
+import { sanitizeOpenAIError } from "./server/modules/ozzy/ozzy.openai.js";
 import { Jimp } from "jimp";
 import jsQR from "jsqr";
 import { readBarcodesFromImageFile } from "zxing-wasm";
@@ -5767,8 +5769,38 @@ async function startServer() {
     return cloned;
   };
 
-  // General helper to call Gemini
-  const callGemini = async (promptText: string, contextJson: string): Promise<{ text: string; success: boolean }> => {
+  // General helper to call OpenAI Responses API (primary) or Gemini (fallback) for Cliente 360°
+  const callGemini = async (promptText: string, contextJson: string, userId = 1): Promise<{ text: string; success: boolean; provider?: string }> => {
+    const systemInstructions = `Você é o Ozzy Virtual, assistente comercial da Kombat Moto Peças.
+Seu objetivo é ajudar no atendimento, vendas, oficina, pós-venda e organização do histórico do cliente.
+Responda sempre em português do Brasil, com linguagem simples, objetiva e comercial.
+Nunca invente valores, peças, estoques ou histórico.
+Use apenas os dados fornecidos pelo sistema.
+Quando faltar informação, diga que precisa confirmar no estoque ou com o cliente.
+Não execute ações sozinho. Apenas sugira próximos passos.`;
+
+    const openAiKey = process.env.OPENAI_API_KEY;
+    if (openAiKey) {
+      try {
+        const usage = ozzyService.getUsageSummary(userId);
+        if (!usage.limit_blocked) {
+          const cfg = ozzyService.getEngineConfig(userId);
+          const modelId = cfg.model || (cfg.available_models?.[0]?.id) || 'gpt-4o-mini';
+          const client = new OpenAI({ apiKey: openAiKey, timeout: 30_000, maxRetries: 1 });
+          const resp = await client.responses.create({
+            model: modelId,
+            instructions: systemInstructions,
+            input: `Contexto real do cliente em JSON:\n${contextJson}\n\nSolicitação:\n${promptText}`
+          });
+          if (resp.output_text) {
+            return { text: resp.output_text.trim(), success: true, provider: 'OpenAI' };
+          }
+        }
+      } catch (e: any) {
+        console.error("[IA] OpenAI Responses call failed:", sanitizeOpenAIError(e));
+      }
+    }
+
     const geminiKey = process.env.GEMINI_API_KEY;
     if (!geminiKey) {
       return { text: "", success: false };
@@ -5779,24 +5811,12 @@ async function startServer() {
       const response = await aiInstance.models.generateContent({
         model: 'gemini-2.5-flash',
         contents: [
-          `Você é a IA Kombat, assistente comercial da Kombat Moto Peças.
-Seu objetivo é ajudar no atendimento, vendas, oficina, pós-venda e organização do histórico do cliente.
-Responda sempre em português do Brasil, com linguagem simples, objetiva e comercial.
-Nunca invente valores, peças, estoques ou histórico.
-Use apenas os dados fornecidos pelo sistema.
-Quando faltar informação, diga que precisa confirmar no estoque ou com o cliente.
-Não execute ações sozinho. Apenas sugira próximos passos.
-
-Abaixo está o contexto do cliente em formato JSON:
-${contextJson}
-
-Instrução específica da solicitação:
-${promptText}`,
+          `${systemInstructions}\n\nAbaixo está o contexto do cliente em formato JSON:\n${contextJson}\n\nInstrução específica da solicitação:\n${promptText}`,
         ],
       });
 
       if (response.text) {
-        return { text: response.text.trim(), success: true };
+        return { text: response.text.trim(), success: true, provider: 'Gemini' };
       }
       return { text: "", success: false };
     } catch (e: any) {
@@ -6081,7 +6101,7 @@ ${promptText}`,
       const buyCount = sales.length;
       const ticketMedio = buyCount > 0 ? totalSpent / buyCount : 0;
       const debtMap = financialService.getCustomerDebtMap();
-      const debtInfo = debtMap.get(Number(clienteId));
+      const debtInfo = debtMap.get(Number(cliente_id));
       const valorEmAberto = debtInfo ? debtInfo.debt_balance : 0;
       const ultimaVisitaDate = sales.length > 0 ? sales[0].date : (atendimentos.length > 0 ? (atendimentos[0] as any).last_contact : null);
 
@@ -6103,12 +6123,12 @@ ${promptText}`,
 
       const masked = maskSensitiveData(c360);
 
-      const hasKey = !!process.env.GEMINI_API_KEY;
+      const hasKey = Boolean(process.env.OPENAI_API_KEY || process.env.GEMINI_API_KEY);
       if (hasKey) {
-        const aiRes = await callGemini(pergunta, JSON.stringify(masked));
+        const aiRes = await callGemini(pergunta, JSON.stringify(masked), userId);
         if (aiRes.success) {
-          logAiRequest(userId, cliente_id, 'perguntar', 'Gemini', pergunta);
-          return res.json({ text: aiRes.text, origem: 'Gemini', status: 'IA Online' });
+          logAiRequest(userId, cliente_id, 'perguntar', aiRes.provider || 'OpenAI', pergunta);
+          return res.json({ text: aiRes.text, origem: aiRes.provider || 'OpenAI', status: 'IA Online' });
         }
       }
 
@@ -6155,7 +6175,7 @@ ${promptText}`,
       const buyCount = sales.length;
       const ticketMedio = buyCount > 0 ? totalSpent / buyCount : 0;
       const debtMap = financialService.getCustomerDebtMap();
-      const debtInfo = debtMap.get(Number(clienteId));
+      const debtInfo = debtMap.get(Number(cliente_id));
       const valorEmAberto = debtInfo ? debtInfo.debt_balance : 0;
       const ultimaVisitaDate = sales.length > 0 ? sales[0].date : (atendimentos.length > 0 ? (atendimentos[0] as any).last_contact : null);
 
@@ -6177,7 +6197,7 @@ ${promptText}`,
 
       const masked = maskSensitiveData(c360);
 
-      const hasKey = !!process.env.GEMINI_API_KEY;
+      const hasKey = Boolean(process.env.OPENAI_API_KEY || process.env.GEMINI_API_KEY);
       if (hasKey) {
         let promptText = "";
         if (acao === 'resumo') {
@@ -6192,10 +6212,10 @@ ${promptText}`,
           promptText = `Gere uma mensagem personalizada e persuasiva de WhatsApp para o cliente. Tipo de mensagem solicitada: ${param || 'pos_venda'}. Insira o nome do cliente, dados da moto e dados da loja: Kombat Moto Peças (Rua Paraná, 342, Centro, Andirá – PR, Tel: 43 3538-4537).`;
         }
 
-        const aiRes = await callGemini(promptText, JSON.stringify(masked));
+        const aiRes = await callGemini(promptText, JSON.stringify(masked), userId);
         if (aiRes.success) {
-          logAiRequest(userId, cliente_id, acao, 'Gemini', `Ação: ${acao} ${param || ''}`);
-          return res.json({ text: aiRes.text, origem: 'Gemini', status: 'IA Online' });
+          logAiRequest(userId, cliente_id, acao, aiRes.provider || 'OpenAI', `Ação: ${acao} ${param || ''}`);
+          return res.json({ text: aiRes.text, origem: aiRes.provider || 'OpenAI', status: 'IA Online' });
         }
       }
 

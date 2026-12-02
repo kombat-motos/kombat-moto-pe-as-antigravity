@@ -27,7 +27,8 @@ export class AIController {
         req.user.id,
         message,
         conversationId,
-        context
+        context,
+        req.user
       );
 
       res.json(result);

@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Bot, X, Send, Trash2, Loader2, Sparkles } from 'lucide-react';
 import { useAIChat } from '../../hooks/useAIChat';
 import { motion, AnimatePresence } from 'framer-motion';
+import { OzzyStructuredDataView } from '../ozzy/OzzyChatPanel';
 
 export default function AIAssistant() {
   const [isOpen, setIsOpen] = useState(false);
@@ -111,13 +112,16 @@ export default function AIAssistant() {
                   className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
                 >
                   <div 
-                    className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm shadow-sm ${
+                    className={`max-w-[92%] rounded-2xl px-4 py-3 text-sm shadow-sm ${
                       msg.role === 'user' 
                         ? 'bg-red-600 text-white rounded-br-none' 
-                        : 'bg-white text-slate-800 border border-slate-100 rounded-bl-none'
+                        : 'bg-zinc-900 text-zinc-100 border border-zinc-800 rounded-bl-none'
                     }`}
                   >
-                    <div className="whitespace-pre-wrap">{msg.content}</div>
+                    <div className="whitespace-pre-wrap text-xs leading-relaxed">{msg.content}</div>
+                    {msg.metadata?.structured_data && (
+                      <OzzyStructuredDataView data={msg.metadata.structured_data} />
+                    )}
                   </div>
                 </div>
               ))}

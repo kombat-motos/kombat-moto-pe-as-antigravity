@@ -8,7 +8,8 @@ import {
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { OzzyAvatar } from './OzzyMascotBadge';
-import { OzzyChatPanel } from './OzzyChatPanel';
+import { OzzyChatPanel, OzzyStructuredDataView } from './OzzyChatPanel';
+import { OzzyOpenAISettingsPanel } from './OzzyOpenAISettingsPanel';
 
 type OzzyMenu =
   | 'overview'
@@ -32,7 +33,7 @@ const MENUS: { id: OzzyMenu; label: string; desc: string; icon: any }[] = [
   { id: 'virtual', label: 'Atendimento ao cliente', desc: 'Configurações isoladas da Ozzy Virtual', icon: Headphones },
   { id: 'test', label: 'Testar conhecimentos', desc: 'Simule perguntas antes de colocar em uso', icon: FlaskConical },
   { id: 'history', label: 'Histórico de conversas', desc: 'Todas as conversas salvas e auditoria', icon: History },
-  { id: 'settings', label: 'Permissões e configurações', desc: 'Acessos, motor de IA e teste de conexão', icon: ShieldCheck }
+  { id: 'settings', label: 'Configuração OpenAI & IA', desc: 'Chave API, modelos, consumo e limites R$/US$', icon: ShieldCheck }
 ];
 
 function fmtBRL(v: number) {
@@ -313,10 +314,21 @@ export const OzzyCenterModule: React.FC = () => {
           </div>
           {overview && (
             <div className="flex items-center gap-2 text-[11px]">
-              <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-bold ${overview.engine_connected ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30' : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'}`}>
+              <button
+                type="button"
+                onClick={() => setMenu('settings')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full font-bold transition cursor-pointer ${
+                  overview.engine_connected
+                    ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-500/25'
+                    : 'bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25'
+                }`}
+                title="Clique para configurar sua chave OpenAI, modelos e limites de gasto"
+              >
                 {overview.engine_connected ? <Wifi size={12} /> : <WifiOff size={12} />}
-                {overview.engine_connected ? `IA Conectada (${overview.engine_model})` : 'Modo Dados Reais Locais'}
-              </span>
+                {overview.engine_connected
+                  ? `OpenAI Conectada (${overview.engine_model})`
+                  : 'Configurar Chave OpenAI'}
+              </button>
             </div>
           )}
         </div>
@@ -344,11 +356,16 @@ export const OzzyCenterModule: React.FC = () => {
               ))}
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
+              <button onClick={() => setMenu('settings')} className="p-5 rounded-2xl bg-zinc-950 hover:bg-zinc-900 border border-emerald-500/40 hover:border-emerald-400 text-left transition cursor-pointer space-y-1.5">
+                <ShieldCheck size={20} className="text-emerald-400" />
+                <div className="text-sm font-black text-white">Configurar OpenAI</div>
+                <p className="text-xs text-zinc-400">Cadastre sua chave API oficial com segurança, escolha o modelo da sua conta e defina limites em R$ e US$.</p>
+              </button>
               <button onClick={() => setMenu('chat')} className="p-5 rounded-2xl bg-zinc-950 hover:bg-zinc-900 border border-zinc-800 hover:border-red-500/50 text-left transition cursor-pointer space-y-1.5">
                 <MessageSquare size={20} className="text-red-500" />
-                <div className="text-sm font-black text-white">Conversar com a Ozzy</div>
-                <p className="text-xs text-zinc-400">Pergunte quanto vendeu hoje, quem está devendo, motos no pátio ou peça uma lista de compras.</p>
+                <div className="text-sm font-black text-white">Ozzy Virtual Empresarial</div>
+                <p className="text-xs text-zinc-400">Consulte estoque, mais vendidos, reposição, contas, inadimplentes, OS, faturamento e gráficos.</p>
               </button>
               <button onClick={() => setMenu('teach')} className="p-5 rounded-2xl bg-zinc-950 hover:bg-zinc-900 border border-zinc-800 hover:border-red-500/50 text-left transition cursor-pointer space-y-1.5">
                 <GraduationCap size={20} className="text-red-500" />
@@ -930,6 +947,9 @@ export const OzzyCenterModule: React.FC = () => {
                   </button>
                 </div>
                 <div className="p-3 rounded-lg bg-zinc-950 text-zinc-100 whitespace-pre-line">{testResult.reply}</div>
+                {testResult.structured_data && (
+                  <OzzyStructuredDataView data={testResult.structured_data} />
+                )}
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-[11px]">
                   <div className="p-2.5 rounded-lg bg-zinc-950"><strong className="text-zinc-400 block">Conhecimentos usados:</strong> {testResult.knowledge_used?.map((k: any) => k.title).join(', ') || 'Nenhum'}</div>
                   <div className="p-2.5 rounded-lg bg-zinc-950"><strong className="text-zinc-400 block">Dados consultados:</strong> {testResult.modules_consulted?.join(', ') || 'Nenhum'}</div>
@@ -968,69 +988,9 @@ export const OzzyCenterModule: React.FC = () => {
           </div>
         )}
 
-        {/* 10. PERMISSÕES E CONFIGURAÇÕES */}
-        {menu === 'settings' && engineCfg && (
-          <div className="space-y-4">
-            <div className="p-5 rounded-2xl bg-zinc-950 border border-zinc-800 space-y-4">
-              <h4 className="text-xs font-black uppercase text-red-400">Motor de Inteligência Artificial (Chaves protegidas no servidor)</h4>
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-[11px] font-bold text-zinc-400 mb-1">Provedor</label>
-                  <select value={engineCfg.provider} onChange={e => setEngineCfg({ ...engineCfg, provider: e.target.value })} className="w-full px-3 py-2 bg-zinc-900 border border-zinc-700 rounded-xl text-xs text-white">
-                    <option value="gemini">Google Gemini (Nativo)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[11px] font-bold text-zinc-400 mb-1">Modelo</label>
-                  <select value={engineCfg.model} onChange={e => setEngineCfg({ ...engineCfg, model: e.target.value })} className="w-full px-3 py-2 bg-zinc-900 border border-zinc-700 rounded-xl text-xs text-white">
-                    <option value="gemini-2.5-flash">gemini-2.5-flash (Rápido e econômico)</option>
-                    <option value="gemini-2.5-pro">gemini-2.5-pro (Análise profunda)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[11px] font-bold text-zinc-400 mb-1">Limite Mensal de Consultas</label>
-                  <input type="number" value={engineCfg.monthly_limit} onChange={e => setEngineCfg({ ...engineCfg, monthly_limit: Number(e.target.value) })} className="w-full px-3 py-2 bg-zinc-900 border border-zinc-700 rounded-xl text-xs text-white" />
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await fetch('/api/ozzy/engine/config', { method: 'PUT', headers: authHeaders(), body: JSON.stringify(engineCfg) });
-                    alert('Configurações do motor salvas!');
-                  }}
-                  className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-black uppercase cursor-pointer"
-                >
-                  Salvar Motor
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const res = await fetch('/api/ozzy/engine/test-connection', { method: 'POST', headers: authHeaders() });
-                    setConnTestResult(await res.json());
-                  }}
-                  className="px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-bold cursor-pointer"
-                >
-                  Testar Conexão
-                </button>
-              </div>
-              {connTestResult && (
-                <div className={`p-3 rounded-xl text-xs ${connTestResult.connected ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-amber-500/15 text-amber-200 border border-amber-500/30'}`}>
-                  {connTestResult.message}
-                </div>
-              )}
-            </div>
-
-            <div className="p-5 rounded-2xl bg-zinc-950 border border-zinc-800 space-y-2.5">
-              <h4 className="text-xs font-black uppercase text-white">Níveis de Acesso e Segurança Ativos no Backend</h4>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
-                <div className="p-3 rounded-xl bg-zinc-900 border border-zinc-800"><strong className="text-red-400 block">Administrador</strong>Acesso total, ensinar regras, financeiro, aprovar ações e configurações.</div>
-                <div className="p-3 rounded-xl bg-zinc-900 border border-zinc-800"><strong className="text-sky-400 block">Atendente / Vendedor</strong>Consultas comerciais e operacionais permitidas, sem custos/margens.</div>
-                <div className="p-3 rounded-xl bg-zinc-900 border border-zinc-800"><strong className="text-amber-400 block">Mecânico</strong>Serviços, motocicletas no pátio e próprios repasses.</div>
-                <div className="p-3 rounded-xl bg-zinc-900 border border-zinc-800"><strong className="text-emerald-400 block">Cliente (Ozzy Virtual)</strong>Somente catálogo público, horários e formas de pagamento.</div>
-              </div>
-            </div>
-          </div>
+        {/* 10. CONFIGURAÇÃO OPENAI, MODELOS, CONSUMO E LIMITES FINANCEIROS */}
+        {menu === 'settings' && (
+          <OzzyOpenAISettingsPanel onConfigUpdated={loadOverview} />
         )}
       </main>
     </div>

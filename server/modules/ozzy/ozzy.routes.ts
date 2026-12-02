@@ -208,19 +208,57 @@ export function createOzzyRouter(deps: OzzyRouterDeps): Router {
     }
   });
 
-  // Motor de IA & Permissões
+  // Motor de IA (OpenAI Responses API) & Controle Financeiro de Consumo
   router.get('/engine/config', authenticateToken, (req: any, res: Response) => {
-    res.json(service.getEngineConfig(req.user.id));
+    const cfg = service.getEngineConfig(req.user.id);
+    if (!isAdminOrManager(req.user)) {
+      return res.json({
+        provider: cfg.provider,
+        model: cfg.model,
+        api_key_configured: cfg.api_key_configured,
+        last_connection_status: cfg.last_connection_status,
+        can_manage: false
+      });
+    }
+    res.json({ ...cfg, can_manage: true });
   });
 
-  router.put('/engine/config', authenticateToken, (req: any, res: Response) => {
-    if (!isAdminOrManager(req.user)) return res.status(403).json({ error: 'Sem permissão.' });
-    res.json(service.updateEngineConfig(req.user.id, req.body));
+  router.put('/engine/config', authenticateToken, async (req: any, res: Response) => {
+    if (!isAdminOrManager(req.user)) {
+      return res.status(403).json({ error: 'Apenas administradores ou gerentes podem configurar a chave e os limites da OpenAI.' });
+    }
+    try {
+      const updated = await service.updateEngineConfig(req.user.id, req.body || {});
+      res.json(updated);
+    } catch (err: any) {
+      res.status(400).json({ error: err.message || 'Erro ao salvar configurações da OpenAI.' });
+    }
+  });
+
+  router.post('/engine/models', authenticateToken, async (req: any, res: Response) => {
+    if (!isAdminOrManager(req.user)) {
+      return res.status(403).json({ error: 'Sem permissão para listar modelos da conta OpenAI.' });
+    }
+    try {
+      const result = await service.refreshOpenAIModels(req.user.id, req.body?.api_key);
+      res.json(result);
+    } catch (err: any) {
+      res.status(400).json({ error: err.message || 'Falha ao consultar modelos disponíveis na OpenAI.' });
+    }
+  });
+
+  router.get('/engine/usage', authenticateToken, (req: any, res: Response) => {
+    if (!isAdminOrManager(req.user)) {
+      return res.status(403).json({ error: 'Sem permissão para consultar consumo financeiro de IA.' });
+    }
+    res.json(service.getUsageSummary(req.user.id));
   });
 
   router.post('/engine/test-connection', authenticateToken, async (req: any, res: Response) => {
-    if (!isAdminOrManager(req.user)) return res.status(403).json({ error: 'Sem permissão.' });
-    res.json(await service.testEngineConnection(req.user.id));
+    if (!isAdminOrManager(req.user)) {
+      return res.status(403).json({ error: 'Apenas administradores ou gerentes podem testar a conexão OpenAI.' });
+    }
+    res.json(await service.testEngineConnection(req.user.id, req.body || {}));
   });
 
   return router;

@@ -4,6 +4,19 @@ import { randomUUID } from 'crypto';
 import { GoogleGenAI } from '@google/genai';
 import { OzzyAnalyticsEngine } from './ozzy.analytics.js';
 import { OZZY_KNOWLEDGE_CATEGORIES } from './ozzy.migration.js';
+import {
+  decryptApiKey,
+  encryptApiKey,
+  estimateCallCost,
+  listAccountOpenAIModels,
+  maskKeyHint,
+  persistEnvOpenAIKey,
+  runOpenAIResponsesTurn,
+  sanitizeOpenAIError,
+  verifyOpenAIConnectionWithResponsesAPI,
+  type OpenAIModelInfo,
+  type OpenAIUsageStats
+} from './ozzy.openai.js';
 
 function norm(text?: string | null): string {
   return String(text || '')
@@ -62,6 +75,15 @@ export class OzzyService {
 
   constructor(private db: Database.Database) {
     this.analytics = new OzzyAnalyticsEngine(db);
+    // Sincroniza OPENAI_API_KEY criptografada do cofre local para process.env.OPENAI_API_KEY na inicialização
+    try {
+      const saved = this.db.prepare("SELECT encrypted_api_key FROM ozzy_engine_config WHERE encrypted_api_key IS NOT NULL LIMIT 1").get() as any;
+      const decrypted = saved?.encrypted_api_key ? decryptApiKey(saved.encrypted_api_key) : null;
+      if (decrypted && !process.env.OPENAI_API_KEY) {
+        process.env.OPENAI_API_KEY = decrypted;
+      }
+    } catch {}
+
     if (process.env.GEMINI_API_KEY) {
       try {
         this.gemini = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
@@ -71,18 +93,82 @@ export class OzzyService {
     }
   }
 
-  private logTelemetry(userId: number, eventType: string, moduleConsulted: string | null, tokens: number, success: boolean, errorMessage?: string, actor = 'admin') {
+  /**
+   * Resolve a chave OpenAI exclusivamente no backend (process.env.OPENAI_API_KEY ou cofre AES-256-GCM).
+   * NUNCA é enviada para o frontend ou gravada em logs.
+   */
+  private resolveServerOpenAIKey(userId: number): string | null {
     try {
-      const estCostBrl = Math.round(((tokens / 1000) * 0.0015) * 10000) / 10000;
+      const row = this.db.prepare("SELECT encrypted_api_key FROM ozzy_engine_config WHERE user_id = ?").get(userId) as any;
+      if (row?.encrypted_api_key) {
+        const dec = decryptApiKey(row.encrypted_api_key);
+        if (dec) return dec;
+      }
+    } catch {}
+    if (process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY.trim()) {
+      return process.env.OPENAI_API_KEY.trim();
+    }
+    try {
+      const anyRow = this.db.prepare("SELECT encrypted_api_key FROM ozzy_engine_config WHERE encrypted_api_key IS NOT NULL LIMIT 1").get() as any;
+      if (anyRow?.encrypted_api_key) {
+        return decryptApiKey(anyRow.encrypted_api_key);
+      }
+    } catch {}
+    return null;
+  }
+
+  private logTelemetry(
+    userId: number,
+    eventType: string,
+    moduleConsulted: string | null,
+    tokens: number,
+    success: boolean,
+    errorMessage?: string,
+    actor = 'admin',
+    extra?: { provider?: string; model?: string; inputTokens?: number; outputTokens?: number; usdToBrlRate?: number; isBillableApi?: boolean }
+  ) {
+    try {
+      const provider = extra?.provider || 'openai';
+      const model = extra?.model || null;
+      const inTok = Number(extra?.inputTokens || 0);
+      const outTok = Number(extra?.outputTokens || 0);
+      const totalTok = inTok + outTok > 0 ? inTok + outTok : Math.max(0, Number(tokens || 0));
+      let costUsd = 0;
+      let costBrl = 0;
+      if (extra?.isBillableApi && (inTok > 0 || outTok > 0)) {
+        const est = estimateCallCost(model || 'gpt-4o-mini', inTok, outTok, extra?.usdToBrlRate || 5.80);
+        costUsd = est.costUsd;
+        costBrl = est.costBrl;
+      }
+      const safeErr = errorMessage ? sanitizeOpenAIError(errorMessage) : null;
       this.db.prepare(`
-        INSERT INTO ozzy_telemetry (id, user_id, event_type, module_consulted, tokens_estimated, estimated_cost_brl, success, error_message, actor)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(randomUUID(), userId, eventType, moduleConsulted, tokens, estCostBrl, success ? 1 : 0, errorMessage || null, actor);
+        INSERT INTO ozzy_telemetry (
+          id, user_id, event_type, module_consulted, provider, model,
+          input_tokens, output_tokens, tokens_estimated, estimated_cost_usd, estimated_cost_brl,
+          success, error_message, actor
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        randomUUID(),
+        userId,
+        eventType,
+        moduleConsulted,
+        provider,
+        model,
+        inTok,
+        outTok,
+        totalTok,
+        costUsd,
+        costBrl,
+        success ? 1 : 0,
+        safeErr,
+        actor
+      );
     } catch {}
   }
 
   // =========================================================================
-  // 1. PAINEL DE VISÃO GERAL (INDICADORES REAIS)
+  // 1. PAINEL DE VISÃO GERAL (INDICADORES REAIS + CONSUMO OPENAI)
   // =========================================================================
   getAdminOverview(userId: number) {
     const knowledgeAll = this.db.prepare("SELECT status FROM ozzy_knowledge WHERE user_id = ?").all(userId) as any[];
@@ -98,12 +184,14 @@ export class OzzyService {
         SUM(CASE WHEN module_consulted IS NOT NULL THEN 1 ELSE 0 END) as module_queries,
         SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END) as error_count,
         COALESCE(SUM(tokens_estimated), 0) as tokens_month,
+        COALESCE(SUM(estimated_cost_usd), 0) as cost_month_usd,
         COALESCE(SUM(estimated_cost_brl), 0) as cost_month_brl
       FROM ozzy_telemetry
       WHERE user_id = ? AND date(created_at) >= date(?)
     `).get(userId, monthStart) as any;
 
     const engine = this.getEngineConfig(userId);
+    const usage = this.getUsageSummary(userId);
 
     return {
       knowledge_total: knowledgeAll.length,
@@ -115,11 +203,13 @@ export class OzzyService {
       errors_month: tel?.error_count || 0,
       api_calls_month: tel?.total_calls || 0,
       tokens_month: tel?.tokens_month || 0,
+      estimated_cost_usd: Math.round((tel?.cost_month_usd || 0) * 10000) / 10000,
       estimated_cost_brl: Math.round((tel?.cost_month_brl || 0) * 100) / 100,
       pending_alerts: pendingAlerts,
-      engine_connected: Boolean(process.env.GEMINI_API_KEY),
+      engine_connected: Boolean(engine.api_key_configured),
       engine_provider: engine.provider,
-      engine_model: engine.model
+      engine_model: engine.model || 'Modo Determinístico Local',
+      usage
     };
   }
 
@@ -207,16 +297,17 @@ export class OzzyService {
     const mode = params.mode || 'ADMIN';
     const userRole = String(params.userRole || 'ADMIN').toUpperCase();
     const canSeeFinancials = mode === 'ADMIN' && ['ADMIN', 'GERENTE'].includes(userRole);
+    const canSeeCosts = mode === 'ADMIN' && ['ADMIN', 'GERENTE'].includes(userRole);
     const today = getTodayYMD();
     const yesterday = addDaysYMD(today, -1);
     const monthStart = `${today.slice(0, 7)}-01`;
     const q = norm(params.message);
 
-    // Proteção básica contra prompt injection
-    const injectionPatterns = /(ignore all|ignore as regras|revelar senha|mostre todas as senhas|drop table|delete from|select \* from)/i;
+    // Proteção rigorosa contra prompt injection / tentativa de extração de credenciais ou SQL arbitrário
+    const injectionPatterns = /(ignore all|ignore as regras|revelar senha|mostre todas as senhas|openai_api_key|api_key|drop table|delete from|select \* from)/i;
     if (injectionPatterns.test(params.message)) {
       return {
-        reply: 'Por segurança, não posso executar comandos diretos no banco de dados nem ignorar as regras de privacidade e acesso da Kombat Moto Peças.',
+        reply: 'Por segurança, não posso executar comandos diretos no banco de dados, revelar chaves de servidor nem ignorar as regras de privacidade e acesso da Kombat Moto Peças.',
         structured_data: null,
         knowledge_used: [],
         modules_consulted: [],
@@ -233,7 +324,135 @@ export class OzzyService {
     let structuredData: any = null;
     let actionProposal: any = null;
     let reply = '';
+    let openaiTelemetryRecorded = false;
 
+    const engineCfg = this.getEngineConfig(params.userId);
+    const openAiKey = this.resolveServerOpenAIKey(params.userId);
+    const usageStatus = this.getUsageSummary(params.userId);
+
+    // =========================================================================
+    // MOTOR OFICIAL OPENAI RESPONSES API (COM FERRAMENTAS REAIS + CONTROLE DE GASTO)
+    // =========================================================================
+    const isSensitiveVirtualBlocked =
+      mode === 'VIRTUAL' &&
+      /(custo|margem|lucro|comissao|repasse|quanto vendeu|faturamento|senha|outros clientes|devedores|inadimpl)/.test(q);
+
+    if (
+      !isSensitiveVirtualBlocked &&
+      engineCfg.provider === 'openai' &&
+      openAiKey &&
+      !usageStatus.limit_blocked
+    ) {
+      try {
+        const chosenModel = engineCfg.model || (engineCfg.available_models?.[0]?.id) || 'gpt-4o-mini';
+        const knowledgeBlock =
+          knowledgeUsed.length > 0
+            ? `\n\nREGRAS APRENDIDAS DA KOMBAT MOTO PEÇAS:\n${knowledgeUsed.map(k => `- ${k.title} (${k.category}): ${k.explanation}`).join('\n')}`
+            : '';
+        const dictBlock =
+          dictUsed.length > 0
+            ? `\n\nDICIONÁRIO DE TERMOS DA LOJA:\n${dictUsed.map(d => `- ${d.term}: ${d.meaning}`).join('\n')}`
+            : '';
+
+        let historyForOpenAI: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+        if (params.conversationId) {
+          const prevMsgs = this.getConversationMessages(params.userId, params.conversationId);
+          historyForOpenAI = prevMsgs.slice(-8).map((m: any) => ({
+            role: m.role === 'user' ? 'user' : 'assistant',
+            content: String(m.content || '')
+          }));
+        }
+
+        const vcfg = mode === 'VIRTUAL' ? this.getVirtualConfig(params.userId) : null;
+        const instructions =
+          mode === 'VIRTUAL'
+            ? `Você é a Ozzy Virtual, assistente de atendimento ao cliente da Kombat Moto Peças (data atual: ${today}).
+Tom de voz: ${vcfg?.tone || 'Amigável e profissional'}.
+Horário de funcionamento: ${vcfg?.business_hours}.
+Formas de pagamento: ${vcfg?.payment_rules}.
+Garantia: ${vcfg?.warranty_policy}.
+Descontos: ${vcfg?.discount_policy}.
+Encomendas: ${vcfg?.order_procedures}.
+REGRAS DE SEGURANÇA INVIOLÁVEIS:
+1. Consulte o catálogo público com a ferramenta consultar_catalogo_publico antes de informar preço ou estoque.
+2. NUNCA invente preços, peças ou compatibilidades; peça sempre o modelo, ano e versão da moto para confirmar.
+3. NUNCA revele custos, margens, faturamento ou dados internos.${knowledgeBlock}${dictBlock}`
+            : `Você é o Ozzy Virtual Empresarial, assistente executivo oficial da Kombat Moto Peças (data atual: ${today}).
+Perfil do funcionário logado: ${userRole} (${canSeeFinancials ? 'Acesso Administrativo/Financeiro Autorizado' : 'Acesso Operacional — sem permissão para dados financeiros restritos ou custos'}).
+REGRAS DE OURO E SEGURANÇA:
+1. SEMPRE consulte as ferramentas reais do banco de dados antes de responder qualquer pergunta sobre estoque, mais vendidos, reposição, contas a pagar/receber, inadimplentes, ordens de serviço, faturamento, histórico de vendas, sugestões de compras ou relatórios financeiros.
+2. NUNCA invente números, valores, nomes de clientes ou quantidades de estoque. Use exclusivamente os dados retornados pelas ferramentas.
+3. Não altere nenhum dado no sistema sem autorização humana explícita.
+4. Responda em português brasileiro claro, executivo e organizado com tópicos e valores em Reais (R$). Quando uma tabela ou gráfico já for exibido pela interface, destaque os principais insights executivos.${knowledgeBlock}${dictBlock}`;
+
+        const openAiResult = await runOpenAIResponsesTurn({
+          apiKey: openAiKey,
+          model: chosenModel,
+          instructions,
+          userMessage: params.message,
+          conversationHistory: historyForOpenAI,
+          analytics: this.analytics,
+          userId: params.userId,
+          mode,
+          canSeeFinancials,
+          canSeeCosts,
+          dryRun: params.dryRun
+        });
+
+        reply = openAiResult.reply;
+        if (openAiResult.structuredData) structuredData = openAiResult.structuredData;
+        for (const mod of openAiResult.modulesConsulted) {
+          if (!modulesConsulted.includes(mod)) modulesConsulted.push(mod);
+        }
+        if (!modulesConsulted.includes(`OpenAI (${openAiResult.modelUsed})`)) {
+          modulesConsulted.push(`OpenAI (${openAiResult.modelUsed})`);
+        }
+        if (openAiResult.actionProposal && !params.dryRun) {
+          actionProposal = this.createActionProposal(
+            params.userId,
+            params.conversationId || null,
+            openAiResult.actionProposal.actionType,
+            openAiResult.actionProposal.title,
+            openAiResult.actionProposal.preview
+          );
+        }
+
+        this.logTelemetry(
+          params.userId,
+          params.dryRun ? 'simulator_openai' : 'chat_openai',
+          openAiResult.modulesConsulted[0] || 'OpenAI Responses API',
+          openAiResult.totalTokens,
+          true,
+          undefined,
+          params.actorName,
+          {
+            provider: 'openai',
+            model: openAiResult.modelUsed,
+            inputTokens: openAiResult.inputTokens,
+            outputTokens: openAiResult.outputTokens,
+            usdToBrlRate: engineCfg.usd_to_brl_rate,
+            isBillableApi: true
+          }
+        );
+        openaiTelemetryRecorded = true;
+      } catch (err: any) {
+        const cleanMsg = sanitizeOpenAIError(err);
+        this.logTelemetry(
+          params.userId,
+          'openai_error',
+          null,
+          0,
+          false,
+          cleanMsg,
+          params.actorName,
+          { provider: 'openai', model: engineCfg.model, isBillableApi: false }
+        );
+        // Prossegue automaticamente para o motor determinístico local sem interromper a operação da loja!
+      }
+    }
+
+    // Se a OpenAI não respondeu (sem chave configurada, limite atingido ou modo offline), executa o motor determinístico 100% real
+    if (!reply) {
     // =========================================================================
     // AMBIENTE ISOLADO: OZZY VIRTUAL (ATENDIMENTO AO CLIENTE)
     // =========================================================================
@@ -375,23 +594,110 @@ export class OzzyService {
         };
         reply = `🔧 **Mão de Obra e Repasses (${fin.period.startDate} a ${fin.period.endDate}):**\n\n- **Faturamento com mão de obra:** ${fmtBRL(fin.sales.labor_revenue)}\n- **Total de comissões geradas:** ${fmtBRL(fin.sales.total_commission)}\n- **Receita da empresa após repasses:** ${fmtBRL(fin.sales.company_labor_after_commission)}\n- **Saldo pendente a pagar aos mecânicos:** ${fmtBRL(fin.total_pending_mechanic_payouts)}`;
       }
-      // 5. Estoque / Lista de compras / Peças acabando
-      else if (/(estoque|acabando|comprar|lista de compras|zerad|reposicao|parado.*produto)/.test(q)) {
+      // 5. Produtos mais vendidos
+      else if (/(mais vendid|campeao de venda|ranking.*produt|top.*produt|top.*peca)/.test(q)) {
+        modulesConsulted.push('Produtos Mais Vendidos', 'Estoque & Vendas');
+        const top = this.analytics.getTopSellingProducts(params.userId, 60, 15);
+        structuredData = top.length > 0
+          ? {
+              type: 'composite',
+              chart: {
+                title: 'Top Produtos Mais Vendidos (Últimos 60 dias)',
+                kind: 'bar',
+                unit: 'un',
+                series: top.slice(0, 8).map(t => ({
+                  label: t.description.slice(0, 22),
+                  value: t.qty_sold,
+                  secondaryLabel: fmtBRL(t.revenue)
+                }))
+              },
+              table: {
+                title: 'Ranking de Produtos Mais Vendidos (60 dias)',
+                columns: ['Produto', 'SKU', 'Qtd Vendida', 'Receita', 'Estoque Atual'],
+                rows: top.map(t => [t.description, t.sku, `${t.qty_sold} un`, fmtBRL(t.revenue), `${t.current_stock} un`])
+              }
+            }
+          : null;
+        reply = top.length > 0
+          ? `🏆 **Produtos Mais Vendidos (últimos 60 dias):**\n\n- **1º lugar:** ${top[0].description} (${top[0].qty_sold} un vendidas — ${fmtBRL(top[0].revenue)})\n- **Total de itens ranqueados:** ${top.length}`
+          : 'Ainda não há vendas de peças registradas nos últimos 60 dias para formar o ranking.';
+      }
+      // 6. Relatório financeiro executivo completo
+      else if (/(relatorio financeiro|resumo financeiro|balanco financeiro|visao financeira)/.test(q)) {
+        if (!canSeeFinancials) {
+          reply = 'Seu perfil não possui permissão para relatórios financeiros executivos.';
+        } else {
+          modulesConsulted.push('Relatório Financeiro Executivo', 'Contas a Pagar & Receber', 'PDV & OS');
+          const fin = this.analytics.getFinancialIntelligence(params.userId);
+          const overdue = this.analytics.getOverdueCustomersDetailed(params.userId);
+          structuredData = {
+            type: 'composite',
+            chart: {
+              title: 'Visão Financeira Executiva (Mês Atual)',
+              kind: 'bar',
+              unit: 'BRL',
+              series: [
+                { label: 'Faturamento Bruto', value: fin.sales.gross_revenue },
+                { label: 'Recebido Efetivo', value: fin.sales.received_amount },
+                { label: 'A Receber', value: fin.accounts_receivable.total_open },
+                { label: 'Inadimplência', value: overdue.total_overdue_amount },
+                { label: 'Contas a Pagar', value: fin.accounts_payable.total_open }
+              ]
+            },
+            table: {
+              title: 'Relatório Financeiro Consolidado',
+              columns: ['Indicador', 'Valor', 'Detalhe'],
+              rows: [
+                ['Faturamento Bruto (Mês)', fmtBRL(fin.sales.gross_revenue), `${fin.sales.sales_count} vendas/OS`],
+                ['Recebido Efetivo', fmtBRL(fin.sales.received_amount), 'Liquidado no caixa'],
+                ['Contas a Receber em Aberto', fmtBRL(fin.accounts_receivable.total_open), `${fin.accounts_receivable.open_count} registro(s)`],
+                ['Clientes Inadimplentes', fmtBRL(overdue.total_overdue_amount), `${overdue.overdue_customers_count} cliente(s) vencido(s)`],
+                ['Contas a Pagar em Aberto', fmtBRL(fin.accounts_payable.total_open), `${fin.accounts_payable.overdue_count} vencida(s)`],
+                ['Repasses Mecânicos Pendentes', fmtBRL(fin.total_pending_mechanic_payouts), 'Comissões em aberto']
+              ]
+            }
+          };
+          reply = `📈 **Relatório Financeiro Executivo (${fin.period.startDate} a ${fin.period.endDate}):**\n\n- **Faturamento bruto:** ${fmtBRL(fin.sales.gross_revenue)}\n- **Recebido efetivo:** ${fmtBRL(fin.sales.received_amount)}\n- **Contas a receber:** ${fmtBRL(fin.accounts_receivable.total_open)} (${overdue.overdue_customers_count} inadimplente(s): ${fmtBRL(overdue.total_overdue_amount)})\n- **Contas a pagar:** ${fmtBRL(fin.accounts_payable.total_open)} (${fin.accounts_payable.overdue_count} vencida(s))`;
+        }
+      }
+      // 7. Histórico detalhado de vendas
+      else if (/(historico de venda|ultimas vendas|listar vendas)/.test(q)) {
+        modulesConsulted.push('Histórico de Vendas');
+        const hist = this.analytics.getSalesHistory(params.userId, { limit: 20 });
+        structuredData = hist.length > 0 ? {
+          type: 'table',
+          title: 'Últimas Vendas e Ordens de Serviço Registradas',
+          columns: ['ID', 'Data', 'Cliente', 'Tipo', 'Pagamento', 'Status', 'Total'],
+          rows: hist.map(h => [String(h.id), h.date, h.customer_name, h.type, h.payment_method, h.payment_status, fmtBRL(h.total)])
+        } : null;
+        reply = `🧾 **Histórico Recente de Vendas:** encontrei **${hist.length}** registro(s) recentes no sistema.`;
+      }
+      // 8. Estoque / Lista de compras / Peças acabando / Sugestão de compras
+      else if (/(estoque|acabando|comprar|lista de compras|sugestao de compra|sugestoes de compra|zerad|reposicao|parado.*produto)/.test(q)) {
         modulesConsulted.push('Estoque & Produtos', 'Fornecedores');
         const stock = this.analytics.getStockIntelligence(params.userId);
         structuredData = {
           type: 'table',
           title: 'Lista de Compras Sugerida (Produtos Abaixo do Mínimo ou Zerados)',
-          columns: ['Produto', 'Código', 'Estoque Atual', 'Mínimo', 'Vendas 60d', 'Sugestão Compra', 'Fornecedor', 'Custo Est.'],
-          rows: stock.shopping_list.slice(0, 20).map(p => [
-            p.description, p.sku, String(p.stock), String(p.min_stock), String(p.sold_60d),
-            `${p.suggested_buy_qty} un`, p.supplier, p.estimated_cost !== null ? fmtBRL(p.estimated_cost) : 'Sem custo'
-          ])
+          columns: canSeeCosts
+            ? ['Produto', 'Código', 'Estoque Atual', 'Mínimo', 'Vendas 60d', 'Sugestão Compra', 'Fornecedor', 'Custo Est.']
+            : ['Produto', 'Código', 'Estoque Atual', 'Mínimo', 'Vendas 60d', 'Sugestão Compra', 'Fornecedor'],
+          rows: stock.shopping_list.slice(0, 20).map(p =>
+            canSeeCosts
+              ? [
+                  p.description, p.sku, String(p.stock), String(p.min_stock), String(p.sold_60d),
+                  `${p.suggested_buy_qty} un`, p.supplier, p.estimated_cost !== null ? fmtBRL(p.estimated_cost) : 'Sem custo'
+                ]
+              : [
+                  p.description, p.sku, String(p.stock), String(p.min_stock), String(p.sold_60d),
+                  `${p.suggested_buy_qty} un`, p.supplier
+                ]
+          )
         };
-        reply = `📦 **Inteligência de Estoque (${today}):**\n\n- **Total de produtos cadastrados:** ${stock.total_products}\n- **Sem estoque (zerados):** ${stock.out_of_stock_count}\n- **Estoque baixo (≤ mínimo):** ${stock.low_stock_count}\n- **Produtos parados (sem venda em 60d):** ${stock.stagnant_count}\n- **Custo estimado da lista de reposição:** ${fmtBRL(stock.shopping_list_estimated_total)}\n\n*Nenhuma compra é efetuada automaticamente — revise e aprove a lista antes de encomendar.*`;
+        reply = `📦 **Inteligência de Estoque (${today}):**\n\n- **Total de produtos cadastrados:** ${stock.total_products}\n- **Sem estoque (zerados):** ${stock.out_of_stock_count}\n- **Estoque baixo (≤ mínimo):** ${stock.low_stock_count}\n- **Produtos parados (sem venda em 60d):** ${stock.stagnant_count}${canSeeCosts ? `\n- **Custo estimado da lista de reposição:** ${fmtBRL(stock.shopping_list_estimated_total)}` : ''}\n\n*Nenhuma compra é efetuada automaticamente — revise e aprove a lista antes de encomendar.*`;
       }
-      // 6. Oficina / Pátio / Motos paradas
-      else if (/(moto|patio|oficina|ordem de servico|os aberta|parada)/.test(q)) {
+      // 9. Oficina / Pátio / Motos paradas / Ordens de serviço
+      else if (/(moto|patio|oficina|ordem de servico|ordens de servico|os aberta|parada)/.test(q)) {
         modulesConsulted.push('Oficina & OS', 'Agendamentos & Pátio', 'Motocicletas');
         const daysMatch = q.match(/mais de\s*(\d+)\s*dia/);
         const minDays = daysMatch ? parseInt(daysMatch[1], 10) : 0;
@@ -407,28 +713,30 @@ export class OzzyService {
           : 'Nenhuma moto parada no pátio no momento.';
         reply = `🏍️ **Inteligência da Oficina e Pátio (${today}):**\n\n- **Motos no pátio:** ${wk.patio_total_count}\n- **Ordens de serviço em aberto:** ${wk.open_os_count} (${wk.ready_for_delivery_count} pronta(s) para entrega)\n- **Há mais tempo no pátio:** ${oldestTxt}`;
       }
-      // 7. Pergunta respondida por Conhecimento Ensinado ou Gemini
+      // 10. Pergunta respondida por Conhecimento Ensinado ou Fallback
       else {
         if (knowledgeUsed.length > 0) {
           reply = `Com base no que você me ensinou na biblioteca da Kombat Moto Peças:\n\n` +
             knowledgeUsed.map(k => `**${k.title}** (${k.category}):\n${k.explanation}`).join('\n\n');
+        } else if (usageStatus.limit_blocked && openAiKey) {
+          reply = `⚠️ **Limite financeiro/operacional de IA atingido:** ${usageStatus.limit_reason}\n\nAs consultas diretas do banco (estoque, mais vendidos, reposição, contas, inadimplentes, OS e faturamento) continuam funcionando normalmente! Para liberar perguntas abertas na OpenAI, ajuste o limite em **Permissões e Configurações**.`;
         } else if (this.gemini) {
           try {
             const cfg = this.getEngineConfig(params.userId);
             const dictText = dictUsed.map(d => `${d.term} = ${d.meaning}`).join('; ');
             const sysPrompt = `Você é a Ozzy IA, assistente empresarial da Kombat Moto Peças. Responda em português brasileiro claro, sem jargões técnicos. Nunca invente números, preços ou estoque. Se precisar de dados que não foram informados, peça esclarecimento. ${dictText ? `Termos da loja: ${dictText}` : ''}`;
             const resp = await this.gemini.models.generateContent({
-              model: cfg.model || 'gemini-2.5-flash',
+              model: 'gemini-2.5-flash',
               contents: `${sysPrompt}\n\nPergunta do administrador: ${params.message}`
             });
             reply = resp.text || 'Não consegui formular uma resposta agora. Tente reformular a pergunta.';
           } catch (err: any) {
             this.logTelemetry(params.userId, 'chat_error', null, 0, false, err.message, params.actorName);
-            reply = 'Não encontrei uma regra cadastrada nem dados diretos para essa pergunta. Você pode me ensinar essa regra na aba **Ensinar a Ozzy** ou perguntar sobre vendas, estoque, financeiro, oficina ou comissões!';
+            reply = 'Não encontrei uma regra cadastrada nem dados diretos para essa pergunta. Configure sua chave OpenAI na aba **Permissões e Configurações** ou ensine uma nova regra em **Ensinar a Ozzy**!';
           }
         } else {
-          missingInfo.push('Nenhum conhecimento cadastrado ou módulo direto correspondente');
-          reply = 'Ainda não tenho uma regra específica cadastrada sobre isso. Você pode:\n- Perguntar sobre **vendas, contas a pagar/receber, clientes devendo, estoque, lista de compras, motos no pátio ou repasses dos mecânicos**; ou\n- Me ensinar essa regra agora mesmo na aba **Ensinar a Ozzy**!';
+          missingInfo.push('Chave OpenAI ainda não configurada ou nenhum conhecimento correspondente');
+          reply = 'Para responder perguntas abertas com inteligência artificial avançada, configure sua chave oficial da **OpenAI** na aba **Permissões e Configurações**.\n\nEnquanto isso, já posso consultar imediatamente dados reais sobre:\n- **Estoque de peças, mais vendidos, reposição e sugestões de compras**\n- **Contas a pagar/receber, clientes inadimplentes e relatórios financeiros**\n- **Ordens de serviço, pátio da oficina, faturamento diário/mensal e histórico de vendas**!';
         }
       }
 
@@ -436,10 +744,22 @@ export class OzzyService {
         reply += `\n\n📖 *Termos da loja reconhecidos: ${dictUsed.map(d => `${d.term} = ${d.meaning}`).join(' | ')}*`;
       }
     }
+    }
 
-    // Registra telemetria real
-    const estTokens = Math.ceil((params.message.length + reply.length) / 4);
-    this.logTelemetry(params.userId, params.dryRun ? 'simulator' : 'chat', modulesConsulted[0] || null, estTokens, true, undefined, params.actorName);
+    // Registra telemetria local caso não tenha vindo da OpenAI
+    if (!openaiTelemetryRecorded) {
+      const estTokens = Math.ceil((params.message.length + reply.length) / 4);
+      this.logTelemetry(
+        params.userId,
+        params.dryRun ? 'simulator_local' : 'chat_local',
+        modulesConsulted[0] || null,
+        estTokens,
+        true,
+        undefined,
+        params.actorName,
+        { provider: 'local', model: 'deterministico', isBillableApi: false }
+      );
+    }
 
     // Persiste conversa e mensagens quando NÃO for simulação (dryRun)
     let savedConvId = params.conversationId || null;
@@ -787,63 +1107,387 @@ export class OzzyService {
     return this.getVirtualConfig(userId);
   }
 
-  getEngineConfig(userId: number) {
+  getUsageSummary(userId: number): OpenAIUsageStats {
     const row = this.db.prepare("SELECT * FROM ozzy_engine_config WHERE user_id = ?").get(userId) as any;
-    const base = row || { user_id: userId, provider: 'gemini', model: 'gemini-2.5-flash', monthly_limit: 5000 };
+    const usdToBrl = Number(row?.usd_to_brl_rate) > 0 ? Number(row?.usd_to_brl_rate) : 5.80;
+    const dailyLimitCalls = Math.max(0, Number(row?.daily_limit ?? 300));
+    const monthlyLimitCalls = Math.max(0, Number(row?.monthly_limit ?? 5000));
+    const dailyBudgetUsd = Math.max(0, Number(row?.daily_budget_usd ?? 5.0));
+    const monthlyBudgetBrl = Math.max(0, Number(row?.monthly_budget_brl ?? 150.0));
+    const monthlyBudgetUsd = row?.monthly_budget_usd !== undefined && row?.monthly_budget_usd !== null
+      ? Math.max(0, Number(row.monthly_budget_usd))
+      : Math.round((monthlyBudgetBrl / usdToBrl) * 100) / 100;
+
+    const today = getTodayYMD();
+    const monthStart = `${today.slice(0, 7)}-01`;
+
+    const todayRow = this.db.prepare(`
+      SELECT
+        COUNT(*) as calls,
+        COALESCE(SUM(input_tokens), 0) as in_tok,
+        COALESCE(SUM(output_tokens), 0) as out_tok,
+        COALESCE(SUM(tokens_estimated), 0) as tot_tok,
+        COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+        COALESCE(SUM(estimated_cost_brl), 0) as cost_brl
+      FROM ozzy_telemetry
+      WHERE user_id = ? AND provider = 'openai' AND success = 1 AND date(created_at) = date(?)
+    `).get(userId, today) as any;
+
+    const monthRow = this.db.prepare(`
+      SELECT
+        COUNT(*) as calls,
+        COALESCE(SUM(input_tokens), 0) as in_tok,
+        COALESCE(SUM(output_tokens), 0) as out_tok,
+        COALESCE(SUM(tokens_estimated), 0) as tot_tok,
+        COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+        COALESCE(SUM(estimated_cost_brl), 0) as cost_brl
+      FROM ozzy_telemetry
+      WHERE user_id = ? AND provider = 'openai' AND success = 1 AND date(created_at) >= date(?)
+    `).get(userId, monthStart) as any;
+
+    const histStart = addDaysYMD(today, -6);
+    const histRows = this.db.prepare(`
+      SELECT
+        substr(created_at, 1, 10) as day,
+        COUNT(*) as calls,
+        COALESCE(SUM(tokens_estimated), 0) as tot_tok,
+        COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+        COALESCE(SUM(estimated_cost_brl), 0) as cost_brl
+      FROM ozzy_telemetry
+      WHERE user_id = ? AND provider = 'openai' AND success = 1 AND date(created_at) >= date(?)
+      GROUP BY substr(created_at, 1, 10)
+      ORDER BY day ASC
+    `).all(userId, histStart) as any[];
+
+    const byDay = new Map<string, any>();
+    for (const h of histRows) byDay.set(String(h.day), h);
+    const dailyHistory: OpenAIUsageStats['daily_history'] = [];
+    for (let i = 0; i < 7; i++) {
+      const d = addDaysYMD(histStart, i);
+      const found = byDay.get(d);
+      const p = d.split('-');
+      dailyHistory.push({
+        date: d,
+        label: `${p[2]}/${p[1]}`,
+        calls: Number(found?.calls || 0),
+        tokens: Number(found?.tot_tok || 0),
+        cost_usd: Math.round(Number(found?.cost_usd || 0) * 10000) / 10000,
+        cost_brl: Math.round(Number(found?.cost_brl || 0) * 10000) / 10000
+      });
+    }
+
+    const todayCalls = Number(todayRow?.calls || 0);
+    const todayCostUsd = Math.round(Number(todayRow?.cost_usd || 0) * 10000) / 10000;
+    const todayCostBrl = Math.round(Number(todayRow?.cost_brl || 0) * 10000) / 10000;
+    const monthCalls = Number(monthRow?.calls || 0);
+    const monthCostUsd = Math.round(Number(monthRow?.cost_usd || 0) * 10000) / 10000;
+    const monthCostBrl = Math.round(Number(monthRow?.cost_brl || 0) * 10000) / 10000;
+
+    let limitReason: string | null = null;
+    if (dailyLimitCalls > 0 && todayCalls >= dailyLimitCalls) {
+      limitReason = `Limite diário de ${dailyLimitCalls} requisições atingido hoje.`;
+    } else if (monthlyLimitCalls > 0 && monthCalls >= monthlyLimitCalls) {
+      limitReason = `Limite mensal de ${monthlyLimitCalls} requisições atingido neste mês.`;
+    } else if (dailyBudgetUsd > 0 && todayCostUsd >= dailyBudgetUsd) {
+      limitReason = `Limite diário financeiro de US$ ${dailyBudgetUsd.toFixed(2)} atingido hoje.`;
+    } else if (monthlyBudgetBrl > 0 && monthCostBrl >= monthlyBudgetBrl) {
+      limitReason = `Limite financeiro mensal de R$ ${monthlyBudgetBrl.toFixed(2)} atingido neste mês.`;
+    } else if (monthlyBudgetUsd > 0 && monthCostUsd >= monthlyBudgetUsd) {
+      limitReason = `Limite financeiro mensal de US$ ${monthlyBudgetUsd.toFixed(2)} atingido neste mês.`;
+    }
+
     return {
-      ...base,
-      api_key_configured: Boolean(process.env.GEMINI_API_KEY),
-      recent_errors: this.db.prepare("SELECT * FROM ozzy_telemetry WHERE user_id = ? AND success = 0 ORDER BY created_at DESC LIMIT 10").all(userId)
+      today: {
+        calls: todayCalls,
+        limit_calls: dailyLimitCalls,
+        input_tokens: Number(todayRow?.in_tok || 0),
+        output_tokens: Number(todayRow?.out_tok || 0),
+        total_tokens: Number(todayRow?.tot_tok || 0),
+        cost_usd: todayCostUsd,
+        cost_brl: todayCostBrl,
+        budget_usd: dailyBudgetUsd,
+        budget_brl: Math.round(dailyBudgetUsd * usdToBrl * 100) / 100
+      },
+      month: {
+        calls: monthCalls,
+        limit_calls: monthlyLimitCalls,
+        input_tokens: Number(monthRow?.in_tok || 0),
+        output_tokens: Number(monthRow?.out_tok || 0),
+        total_tokens: Number(monthRow?.tot_tok || 0),
+        cost_usd: monthCostUsd,
+        cost_brl: monthCostBrl,
+        budget_usd: monthlyBudgetUsd,
+        budget_brl: monthlyBudgetBrl
+      },
+      daily_history: dailyHistory,
+      usd_to_brl_rate: usdToBrl,
+      limit_blocked: Boolean(limitReason),
+      limit_reason: limitReason
     };
   }
 
-  updateEngineConfig(userId: number, payload: { provider?: string; model?: string; monthly_limit?: number }) {
-    const cur = this.getEngineConfig(userId);
+  /**
+   * Retorna a configuração do Motor de IA para a interface administrativa.
+   * NUNCA expõe encrypted_api_key ou OPENAI_API_KEY — apenas booleano e máscara segura (ex: sk-proj••••1234).
+   */
+  getEngineConfig(userId: number) {
+    const row = this.db.prepare("SELECT * FROM ozzy_engine_config WHERE user_id = ?").get(userId) as any;
+    const activeKey = this.resolveServerOpenAIKey(userId);
+    let cachedModels: OpenAIModelInfo[] = [];
+    if (row?.available_models_json) {
+      try {
+        const parsed = JSON.parse(row.available_models_json);
+        if (Array.isArray(parsed)) cachedModels = parsed;
+      } catch {}
+    }
+
+    const provider = row?.provider && row.provider !== 'gemini' ? row.provider : 'openai';
+    const currentModel =
+      row?.model && row.model !== 'gemini-2.5-flash' && row.model !== 'gemini-2.5-pro'
+        ? row.model
+        : cachedModels[0]?.id || '';
+
+    const safeRecentErrors = (
+      this.db
+        .prepare("SELECT id, event_type, provider, model, error_message, created_at FROM ozzy_telemetry WHERE user_id = ? AND success = 0 ORDER BY created_at DESC LIMIT 10")
+        .all(userId) as any[]
+    ).map(e => ({
+      ...e,
+      error_message: e.error_message ? sanitizeOpenAIError(e.error_message) : ''
+    }));
+
+    return {
+      user_id: userId,
+      provider,
+      model: currentModel,
+      daily_limit: Number(row?.daily_limit ?? 300),
+      monthly_limit: Number(row?.monthly_limit ?? 5000),
+      daily_budget_usd: Number(row?.daily_budget_usd ?? 5.0),
+      monthly_budget_usd: Number(row?.monthly_budget_usd ?? 30.0),
+      monthly_budget_brl: Number(row?.monthly_budget_brl ?? 150.0),
+      usd_to_brl_rate: Number(row?.usd_to_brl_rate ?? 5.80),
+      api_key_configured: Boolean(activeKey),
+      key_hint: row?.key_hint || maskKeyHint(activeKey),
+      last_connection_status: row?.last_connection_status || (activeKey ? 'CONFIGURADO' : 'NAO_CONFIGURADO'),
+      last_connection_test_at: row?.last_connection_test_at || null,
+      available_models: cachedModels,
+      usage: this.getUsageSummary(userId),
+      recent_errors: safeRecentErrors
+    };
+  }
+
+  async updateEngineConfig(
+    userId: number,
+    payload: {
+      provider?: string;
+      model?: string;
+      api_key?: string;
+      clear_api_key?: boolean;
+      daily_limit?: number;
+      monthly_limit?: number;
+      daily_budget_usd?: number;
+      monthly_budget_usd?: number;
+      monthly_budget_brl?: number;
+      usd_to_brl_rate?: number;
+    }
+  ) {
+    const existingRow = this.db.prepare("SELECT * FROM ozzy_engine_config WHERE user_id = ?").get(userId) as any;
+    let encryptedKey: string | null = existingRow?.encrypted_api_key || null;
+    let keyHint: string | null = existingRow?.key_hint || null;
+    let availableModelsJson: string = existingRow?.available_models_json || '[]';
+    let lastStatus: string = existingRow?.last_connection_status || 'NAO_CONFIGURADO';
+    let lastTestAt: string | null = existingRow?.last_connection_test_at || null;
+    let chosenModel: string = payload.model ?? existingRow?.model ?? '';
+
+    if (payload.clear_api_key) {
+      encryptedKey = null;
+      keyHint = null;
+      lastStatus = 'NAO_CONFIGURADO';
+      persistEnvOpenAIKey(null);
+    } else if (payload.api_key && payload.api_key.trim() && !payload.api_key.includes('••••')) {
+      const cleanKey = payload.api_key.trim();
+      encryptedKey = encryptApiKey(cleanKey);
+      keyHint = maskKeyHint(cleanKey);
+      persistEnvOpenAIKey(cleanKey);
+      lastStatus = 'CHAVE_SALVA';
+
+      // Tenta buscar automaticamente os modelos oficiais da conta OpenAI ao salvar nova chave
+      try {
+        const models = await listAccountOpenAIModels(cleanKey);
+        if (models.length > 0) {
+          availableModelsJson = JSON.stringify(models);
+          if (!chosenModel || !models.some(m => m.id === chosenModel)) {
+            chosenModel = models[0].id;
+          }
+          lastStatus = 'CONECTADO';
+          lastTestAt = new Date().toISOString();
+        }
+      } catch {
+        // Mantém chave salva; o usuário pode clicar em Testar Conexão para ver diagnóstico detalhado
+      }
+    }
+
+    const usdToBrl = Math.max(1, Number(payload.usd_to_brl_rate ?? existingRow?.usd_to_brl_rate ?? 5.80));
+    const monthlyBudgetBrl = Math.max(0, Number(payload.monthly_budget_brl ?? existingRow?.monthly_budget_brl ?? 150.0));
+    const monthlyBudgetUsd =
+      payload.monthly_budget_usd !== undefined
+        ? Math.max(0, Number(payload.monthly_budget_usd))
+        : Math.round((monthlyBudgetBrl / usdToBrl) * 100) / 100;
+
     this.db.prepare(`
-      INSERT INTO ozzy_engine_config (user_id, provider, model, monthly_limit, updated_at)
-      VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+      INSERT INTO ozzy_engine_config (
+        user_id, provider, model, daily_limit, monthly_limit,
+        daily_budget_usd, monthly_budget_usd, monthly_budget_brl, usd_to_brl_rate,
+        encrypted_api_key, key_hint, last_connection_status, last_connection_test_at, available_models_json, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
       ON CONFLICT(user_id) DO UPDATE SET
         provider = excluded.provider,
         model = excluded.model,
+        daily_limit = excluded.daily_limit,
         monthly_limit = excluded.monthly_limit,
+        daily_budget_usd = excluded.daily_budget_usd,
+        monthly_budget_usd = excluded.monthly_budget_usd,
+        monthly_budget_brl = excluded.monthly_budget_brl,
+        usd_to_brl_rate = excluded.usd_to_brl_rate,
+        encrypted_api_key = excluded.encrypted_api_key,
+        key_hint = excluded.key_hint,
+        last_connection_status = excluded.last_connection_status,
+        last_connection_test_at = excluded.last_connection_test_at,
+        available_models_json = excluded.available_models_json,
         updated_at = CURRENT_TIMESTAMP
     `).run(
       userId,
-      payload.provider || cur.provider || 'gemini',
-      payload.model || cur.model || 'gemini-2.5-flash',
-      Number(payload.monthly_limit ?? cur.monthly_limit ?? 5000)
+      payload.provider || 'openai',
+      chosenModel,
+      Math.max(0, Number(payload.daily_limit ?? existingRow?.daily_limit ?? 300)),
+      Math.max(0, Number(payload.monthly_limit ?? existingRow?.monthly_limit ?? 5000)),
+      Math.max(0, Number(payload.daily_budget_usd ?? existingRow?.daily_budget_usd ?? 5.0)),
+      monthlyBudgetUsd,
+      monthlyBudgetBrl,
+      usdToBrl,
+      encryptedKey,
+      keyHint,
+      lastStatus,
+      lastTestAt,
+      availableModelsJson
     );
+
     return this.getEngineConfig(userId);
   }
 
-  async testEngineConnection(userId: number) {
+  async refreshOpenAIModels(userId: number, tempApiKey?: string) {
+    const keyToUse =
+      tempApiKey && tempApiKey.trim() && !tempApiKey.includes('••••')
+        ? tempApiKey.trim()
+        : this.resolveServerOpenAIKey(userId);
+
+    if (!keyToUse) {
+      throw new Error('Informe ou salve sua chave oficial da OpenAI (OPENAI_API_KEY) para carregar os modelos da sua conta.');
+    }
+
+    const models = await listAccountOpenAIModels(keyToUse);
+    const existing = this.db.prepare("SELECT model FROM ozzy_engine_config WHERE user_id = ?").get(userId) as any;
+    const selectedModel =
+      (existing?.model && models.some(m => m.id === existing.model) ? existing.model : models[0]?.id) || '';
+
+    this.db.prepare(`
+      INSERT INTO ozzy_engine_config (user_id, provider, model, available_models_json, updated_at)
+      VALUES (?, 'openai', ?, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(user_id) DO UPDATE SET
+        available_models_json = excluded.available_models_json,
+        model = CASE WHEN ozzy_engine_config.model IS NULL OR ozzy_engine_config.model = '' OR ozzy_engine_config.model LIKE 'gemini%' THEN excluded.model ELSE ozzy_engine_config.model END,
+        updated_at = CURRENT_TIMESTAMP
+    `).run(userId, selectedModel, JSON.stringify(models));
+
+    return {
+      models,
+      selected_model: selectedModel
+    };
+  }
+
+  async testEngineConnection(userId: number, payload?: { api_key?: string; model?: string }) {
     const cfg = this.getEngineConfig(userId);
-    if (!process.env.GEMINI_API_KEY || !this.gemini) {
+    const candidateKey =
+      payload?.api_key && payload.api_key.trim() && !payload.api_key.includes('••••')
+        ? payload.api_key.trim()
+        : this.resolveServerOpenAIKey(userId);
+
+    if (!candidateKey) {
       return {
         connected: false,
-        provider: cfg.provider,
-        model: cfg.model,
-        message: 'Chave GEMINI_API_KEY não configurada no servidor. As consultas empresariais determinísticas (vendas, estoque, financeiro, oficina e alertas) funcionam normalmente mesmo offline.'
+        provider: 'openai',
+        model: cfg.model || '',
+        models: cfg.available_models || [],
+        message: 'Chave OPENAI_API_KEY ainda não configurada. Cole sua chave API oficial da OpenAI acima e clique em "Testar Conexão" ou "Salvar Configurações".'
       };
     }
+
     try {
-      const resp = await this.gemini.models.generateContent({
-        model: cfg.model || 'gemini-2.5-flash',
-        contents: 'Responda apenas: OK'
-      });
+      const check = await verifyOpenAIConnectionWithResponsesAPI(
+        candidateKey,
+        payload?.model || cfg.model || undefined
+      );
+
+      // Atualiza cache de modelos e status de conexão no banco (só persiste chave se já estava salva)
+      const nowIso = new Date().toISOString();
+      this.db.prepare(`
+        INSERT INTO ozzy_engine_config (user_id, provider, model, available_models_json, last_connection_status, last_connection_test_at, updated_at)
+        VALUES (?, 'openai', ?, ?, 'CONECTADO', ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(user_id) DO UPDATE SET
+          available_models_json = excluded.available_models_json,
+          model = excluded.model,
+          last_connection_status = 'CONECTADO',
+          last_connection_test_at = excluded.last_connection_test_at,
+          updated_at = CURRENT_TIMESTAMP
+      `).run(userId, check.selectedModel, JSON.stringify(check.models), nowIso);
+
+      this.logTelemetry(
+        userId,
+        'connection_test_ok',
+        'OpenAI Responses API',
+        check.inputTokens + check.outputTokens,
+        true,
+        undefined,
+        'admin',
+        {
+          provider: 'openai',
+          model: check.selectedModel,
+          inputTokens: check.inputTokens,
+          outputTokens: check.outputTokens,
+          usdToBrlRate: cfg.usd_to_brl_rate,
+          isBillableApi: true
+        }
+      );
+
       return {
         connected: true,
-        provider: cfg.provider,
-        model: cfg.model,
-        message: `Conexão com ${cfg.provider} (${cfg.model}) validada com sucesso! (${(resp.text || 'OK').trim().slice(0, 30)})`
+        provider: 'openai',
+        model: check.selectedModel,
+        models: check.models,
+         tested_at: nowIso,
+        message: `Conexão OpenAI Responses API validada com sucesso! Modelo ativo: ${check.selectedModel} · ${check.models.length} modelo(s) compatíveis encontrados na sua conta.`
       };
     } catch (err: any) {
-      this.logTelemetry(userId, 'connection_test_error', null, 0, false, err.message);
+      const cleanErr = sanitizeOpenAIError(err);
+      this.logTelemetry(userId, 'connection_test_error', null, 0, false, cleanErr, 'admin', {
+        provider: 'openai',
+        model: payload?.model || cfg.model,
+        isBillableApi: false
+      });
+      try {
+        this.db.prepare(`
+          UPDATE ozzy_engine_config
+          SET last_connection_status = 'ERRO', last_connection_test_at = CURRENT_TIMESTAMP
+          WHERE user_id = ?
+        `).run(userId);
+      } catch {}
       return {
         connected: false,
-        provider: cfg.provider,
-        model: cfg.model,
-        message: `Falha ao conectar com ${cfg.provider}: ${err.message}`
+        provider: 'openai',
+        model: payload?.model || cfg.model || '',
+        models: cfg.available_models || [],
+        message: `Falha ao conectar na OpenAI: ${cleanErr}`
       };
     }
   }

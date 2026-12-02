@@ -3,7 +3,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   Send, Plus, Search, Copy, Check, Mic, MicOff, Paperclip, ThumbsUp,
   ThumbsDown, Edit3, Sparkles, AlertCircle, Download, CheckCircle, XCircle,
-  MessageSquare
+  MessageSquare, BarChart3
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { OzzyAvatar } from './OzzyMascotBadge';
@@ -14,17 +14,120 @@ interface OzzyChatPanelProps {
 }
 
 const SUGGESTED_QUESTIONS = [
-  'Quanto vendi hoje?',
-  'Quanto vendi neste mês?',
-  'Compare minhas vendas deste mês com o mês passado',
-  'Quanto tenho para receber?',
-  'Quem está com pagamento atrasado?',
-  'Quanto tenho para pagar?',
-  'Quanto devo pagar aos mecânicos?',
-  'Ozzy, monte uma lista de compras com os produtos que estão acabando',
-  'Quais motos estão paradas há mais de 3 dias?',
-  'Qual moto está há mais tempo no pátio?'
+  'Quais são os produtos mais vendidos da loja?',
+  'Quais peças precisam de reposição e qual a sugestão de compras?',
+  'Mostre o faturamento diário e mensal da loja',
+  'Quais clientes estão inadimplentes?',
+  'Quais contas tenho a pagar e a receber?',
+  'Quais ordens de serviço estão abertas e motos no pátio?',
+  'Mostre o histórico recente de vendas',
+  'Gere um relatório financeiro completo da empresa',
+  'Consulte o estoque de peças de freio ou relação',
+  'Compare minhas vendas deste mês com o mês passado'
 ];
+
+function fmtChartVal(val: number, unit?: string) {
+  if (unit === 'BRL') {
+    return `R$ ${(Number(val) || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+  return `${Number(val) || 0}${unit ? ` ${unit}` : ''}`;
+}
+
+export const OzzyStructuredDataView: React.FC<{
+  data: any;
+  onExportTable?: (table: { title: string; columns: string[]; rows: string[][] }) => void;
+}> = ({ data, onExportTable }) => {
+  if (!data) return null;
+
+  const chart = data.type === 'chart' ? data : data.type === 'composite' ? data.chart : null;
+  const table = data.type === 'table' ? data : data.type === 'composite' ? data.table : null;
+
+  const maxChartVal = chart?.series?.length
+    ? Math.max(...chart.series.map((s: any) => Math.abs(Number(s.value) || 0)), 1)
+    : 1;
+
+  return (
+    <div className="space-y-3 mt-2">
+      {/* Gráfico Executivo Interativo */}
+      {chart && Array.isArray(chart.series) && chart.series.length > 0 && (
+        <div className="rounded-xl border border-zinc-800 bg-zinc-950 p-3.5 space-y-2.5">
+          <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 pb-2">
+            <span className="text-[11px] font-black text-zinc-100 flex items-center gap-1.5">
+              <BarChart3 size={13} className="text-red-500" />
+              {chart.title}
+            </span>
+            <span className="text-[9px] uppercase font-bold text-zinc-500">Dados Reais SQLite</span>
+          </div>
+          <div className="space-y-2">
+            {chart.series.map((item: any, idx: number) => {
+              const val = Math.max(0, Number(item.value) || 0);
+              const pct = Math.max(4, Math.min(100, Math.round((val / maxChartVal) * 100)));
+              return (
+                <div key={idx} className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px] gap-2">
+                    <span className="font-bold text-zinc-200 truncate">{item.label}</span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {item.secondaryLabel && (
+                        <span className="text-zinc-500">{item.secondaryLabel}</span>
+                      )}
+                      <span className="font-black text-emerald-400 font-mono">
+                        {fmtChartVal(val, chart.unit)}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="w-full h-2 rounded-full bg-zinc-900 overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-red-600 via-rose-500 to-amber-500 transition-all duration-500"
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Tabela Estruturada + Exportar Excel */}
+      {table && Array.isArray(table.rows) && table.rows.length > 0 && (
+        <div className="rounded-xl border border-zinc-800 bg-zinc-950 overflow-hidden">
+          <div className="flex items-center justify-between px-3 py-2 bg-zinc-900 border-b border-zinc-800">
+            <span className="text-[11px] font-black text-zinc-200">{table.title}</span>
+            {onExportTable && (
+              <button
+                type="button"
+                onClick={() => onExportTable(table)}
+                className="text-[10px] font-bold text-emerald-400 hover:text-emerald-300 flex items-center gap-1 cursor-pointer"
+              >
+                <Download size={11} /> Exportar Excel
+              </button>
+            )}
+          </div>
+          <div className="overflow-x-auto max-h-64">
+            <table className="w-full text-[11px] text-left">
+              <thead className="bg-zinc-950 text-zinc-400 uppercase text-[9px] sticky top-0">
+                <tr>
+                  {(table.columns || []).map((c: string, i: number) => (
+                    <th key={i} className="p-2 whitespace-nowrap">{c}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-800/70">
+                {table.rows.map((row: string[], ri: number) => (
+                  <tr key={ri} className="hover:bg-zinc-900/50">
+                    {row.map((cell, ci) => (
+                      <td key={ci} className="p-2 text-zinc-200 whitespace-nowrap">{cell}</td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
 
 export const OzzyChatPanel: React.FC<OzzyChatPanelProps> = ({
   onTeachCorrection,
@@ -271,13 +374,13 @@ export const OzzyChatPanel: React.FC<OzzyChatPanelProps> = ({
             <div className="h-full flex flex-col items-center justify-center text-center max-w-2xl mx-auto space-y-5">
               <OzzyAvatar size="lg" />
               <div>
-                <h3 className="text-lg font-black text-white">Olá! Eu sou a OZZY IA da Kombat Moto Peças</h3>
+                <h3 className="text-lg font-black text-white">Ozzy Virtual Empresarial — OpenAI Responses API</h3>
                 <p className="text-xs text-zinc-400 mt-1">
-                  Converse comigo em português normal. Consulto dados reais de vendas, estoque, contas, oficina e mecânicos em segundos.
+                  Pergunte em linguagem natural sobre estoque, mais vendidos, reposição, contas a pagar/receber, inadimplentes, OS, faturamento e relatórios financeiros.
                 </p>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 w-full">
-                {SUGGESTED_QUESTIONS.slice(0, 8).map(q => (
+                {SUGGESTED_QUESTIONS.map(q => (
                   <button
                     key={q}
                     type="button"
@@ -293,7 +396,7 @@ export const OzzyChatPanel: React.FC<OzzyChatPanelProps> = ({
             messages.map(m => (
               <div key={m.id} className={`flex gap-3 ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
                 {m.role !== 'user' && <OzzyAvatar size="sm" />}
-                <div className={`max-w-[88%] rounded-2xl p-3.5 text-xs leading-relaxed space-y-3 ${
+                <div className={`max-w-[90%] rounded-2xl p-3.5 text-xs leading-relaxed space-y-3 ${
                   m.role === 'user'
                     ? 'bg-red-600 text-white font-medium'
                     : 'bg-zinc-900 border border-zinc-800 text-zinc-100'
@@ -305,41 +408,11 @@ export const OzzyChatPanel: React.FC<OzzyChatPanelProps> = ({
                   )}
                   <div className="whitespace-pre-line">{m.content}</div>
 
-                  {/* Tabela Estruturada + Exportar */}
-                  {m.structured_data?.type === 'table' && m.structured_data.rows?.length > 0 && (
-                    <div className="rounded-xl border border-zinc-800 bg-zinc-950 overflow-hidden mt-2">
-                      <div className="flex items-center justify-between px-3 py-2 bg-zinc-900 border-b border-zinc-800">
-                        <span className="text-[11px] font-black text-zinc-200">{m.structured_data.title}</span>
-                        <button
-                          type="button"
-                          onClick={() => handleExportTable(m.structured_data)}
-                          className="text-[10px] font-bold text-emerald-400 hover:text-emerald-300 flex items-center gap-1 cursor-pointer"
-                        >
-                          <Download size={11} /> Exportar Excel
-                        </button>
-                      </div>
-                      <div className="overflow-x-auto max-h-64">
-                        <table className="w-full text-[11px] text-left">
-                          <thead className="bg-zinc-950 text-zinc-400 uppercase text-[9px] sticky top-0">
-                            <tr>
-                              {m.structured_data.columns.map((c: string, i: number) => (
-                                <th key={i} className="p-2 whitespace-nowrap">{c}</th>
-                              ))}
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-zinc-800/70">
-                            {m.structured_data.rows.map((row: string[], ri: number) => (
-                              <tr key={ri} className="hover:bg-zinc-900/50">
-                                {row.map((cell, ci) => (
-                                  <td key={ci} className="p-2 text-zinc-200 whitespace-nowrap">{cell}</td>
-                                ))}
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  )}
+                  {/* Gráficos e Tabelas Estruturadas + Exportar */}
+                  <OzzyStructuredDataView
+                    data={m.structured_data}
+                    onExportTable={handleExportTable}
+                  />
 
                   {/* Proposta de Ação Assistida (3 etapas: Entendido -> Prévia -> Aprovar) */}
                   {m.action_proposal && (
@@ -409,7 +482,7 @@ export const OzzyChatPanel: React.FC<OzzyChatPanelProps> = ({
           {sending && (
             <div className="flex items-center gap-2.5 text-xs text-zinc-400">
               <OzzyAvatar size="sm" />
-              <span className="animate-pulse">Ozzy está consultando os dados reais da empresa...</span>
+              <span className="animate-pulse">Ozzy está consultando o banco de dados real e processando a resposta...</span>
             </div>
           )}
           <div ref={endRef} />
@@ -441,7 +514,7 @@ export const OzzyChatPanel: React.FC<OzzyChatPanelProps> = ({
             </button>
             <input
               type="text"
-              placeholder="Pergunte qualquer coisa para a Ozzy (ex: Quanto vendi hoje? Quais peças estão acabando?)..."
+              placeholder="Pergunte em linguagem natural (ex: Quais peças mais vendem? Quem está inadimplente? Relatório financeiro)..."
               value={input}
               onChange={e => setInput(e.target.value)}
               className="flex-1 px-4 py-2.5 bg-zinc-950 border border-zinc-700 rounded-xl text-xs text-white placeholder:text-zinc-500 outline-none focus:border-red-500"
