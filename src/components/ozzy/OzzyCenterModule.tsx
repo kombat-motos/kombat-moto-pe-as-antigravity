@@ -244,6 +244,8 @@ export const OzzyCenterModule: React.FC = () => {
         body: JSON.stringify({ question: testQuestion, domain: testDomain })
       });
       setTestResult(await res.json());
+      loadOverview();
+      window.dispatchEvent(new CustomEvent('ozzy:usage-updated'));
     } finally {
       setTesting(false);
     }

@@ -62,10 +62,12 @@ export function useAIChat(initialContext: AIContext) {
           created_at: new Date().toISOString(),
           metadata: {
             structured_data: data.structured_data || null,
-            modules_consulted: data.modules_consulted || []
+            modules_consulted: data.modules_consulted || [],
+            metrics: data.metrics || null
           }
         };
         setMessages(prev => [...prev, aiMessage]);
+        window.dispatchEvent(new CustomEvent('ozzy:usage-updated'));
       } else {
         const errorMsg: AIMessageType = {
           id: Date.now().toString() + '-err',

@@ -2,14 +2,14 @@ import Database from "better-sqlite3";
 import { OzzyService } from "../ozzy/ozzy.service.js";
 
 /**
- * Unifica o widget flutuante de IA (AIAssistant) com o motor oficial Ozzy IA 2.0 + OpenAI Responses API,
- * preservando compatibilidade total com o contrato { success, conversationId, message, structured_data }.
+ * Unifica o widget flutuante de IA (AIAssistant) com a instância única oficial do OzzyService,
+ * garantindo que Chat Flutuante, Conversar com a Ozzy, Análise da Empresa e Simulador usem o mesmo motor.
  */
 export class AIService {
   private ozzy: OzzyService;
 
-  constructor(private db: Database.Database) {
-    this.ozzy = new OzzyService(db);
+  constructor(private db: Database.Database, sharedOzzy?: OzzyService) {
+    this.ozzy = sharedOzzy || new OzzyService(db);
   }
 
   async processChat(
@@ -33,7 +33,8 @@ export class AIService {
       conversationId: res.conversation_id,
       message: res.reply,
       structured_data: res.structured_data || null,
-      modules_consulted: res.modules_consulted || []
+      modules_consulted: res.modules_consulted || [],
+      metrics: res.metrics || null
     };
   }
 }

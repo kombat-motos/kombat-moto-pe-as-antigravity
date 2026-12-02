@@ -6,7 +6,7 @@
 // - Cache inteligente com invalidação automática por fingerprint real do banco e isolamento por cargo
 import { createHash } from 'node:crypto';
 import type Database from 'better-sqlite3';
-import { OzzyAnalyticsEngine } from './ozzy.analytics.js';
+import { OzzyAnalyticsEngine, getBrasiliaYMD, addDaysYMD } from './ozzy.analytics.js';
 
 export type OzzyProcessingMode = 'ECONOMICO' | 'INTELIGENTE' | 'AVANCADO' | 'LOCAL_ZERO_API' | 'CACHE';
 
@@ -57,14 +57,7 @@ function fmtBRL(v: number): string {
 }
 
 function getTodayYMD(): string {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
-
-function addDaysYMD(ymd: string, days: number): string {
-  const d = new Date(`${ymd}T12:00:00`);
-  d.setDate(d.getDate() + days);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return getBrasiliaYMD();
 }
 
 /**
@@ -198,11 +191,37 @@ export function tryResolveZeroApiAnswer(params: {
     }
     const s = analytics.getSalesSummary(userId, today, today);
     return {
-      reply: `**Vendas de hoje (${today}):**\n- **Faturamento bruto:** ${fmtBRL(s.gross_revenue)} (${s.sales_count} registro(s): ${s.pdv_count} PDV e ${s.os_count} OS)\n- **Recebido hoje:** ${fmtBRL(s.received_amount)}\n- **Pendente / Fiado:** ${fmtBRL(s.pending_amount)}\n- **Ticket médio:** ${fmtBRL(s.average_ticket)}`,
+      reply: `**Vendas de hoje (${today} — Horário de Brasília):**\n- **Faturamento bruto:** ${fmtBRL(s.gross_revenue)} (${s.sales_count} registro(s): ${s.pdv_count} PDV e ${s.os_count} OS)\n- **Recebido hoje:** ${fmtBRL(s.received_amount)}\n- **Pendente / Fiado:** ${fmtBRL(s.pending_amount)}\n- **Ticket médio:** ${fmtBRL(s.average_ticket)}`,
       structuredData: s.by_payment_method.length > 0
         ? {
             type: 'table',
             title: `Vendas de Hoje (${today}) por Forma de Pagamento`,
+            columns: ['Forma de Pagamento', 'Qtd', 'Total'],
+            rows: s.by_payment_method.map(p => [p.method, String(p.count), fmtBRL(p.total)])
+          }
+        : null,
+      modulesConsulted: ['Vendas & PDV (Consulta Direta)'],
+      domain: 'vendas'
+    };
+  }
+
+  // 3.1b. Quanto vendi neste mês?
+  if (/^(ozzy[,:\s]*)?(quanto|qual|total).*(vendi|faturamento|vendas).*(neste mes|esse mes|este mes|mes atual|no mes)\??$/.test(q)) {
+    if (!canSeeFinancials) {
+      return {
+        reply: 'Seu perfil não possui permissão para consultar dados financeiros de faturamento.',
+        modulesConsulted: ['Controle de Permissões'],
+        domain: 'financeiro'
+      };
+    }
+    const monthStart = `${today.slice(0, 7)}-01`;
+    const s = analytics.getSalesSummary(userId, monthStart, today);
+    return {
+      reply: `**Vendas do mês atual (${monthStart} a ${today}):**\n- **Faturamento bruto:** ${fmtBRL(s.gross_revenue)} (${s.sales_count} registro(s): ${s.pdv_count} PDV e ${s.os_count} OS)\n- **Recebido:** ${fmtBRL(s.received_amount)}\n- **Pendente / A receber:** ${fmtBRL(s.pending_amount)}\n- **Mão de obra:** ${fmtBRL(s.labor_revenue)} · **Ticket médio:** ${fmtBRL(s.average_ticket)}`,
+      structuredData: s.by_payment_method.length > 0
+        ? {
+            type: 'table',
+            title: `Vendas do Mês (${monthStart} a ${today}) por Forma de Pagamento`,
             columns: ['Forma de Pagamento', 'Qtd', 'Total'],
             rows: s.by_payment_method.map(p => [p.method, String(p.count), fmtBRL(p.total)])
           }
@@ -224,13 +243,20 @@ export function tryResolveZeroApiAnswer(params: {
             columns: ['Cliente', 'Placa', 'Modelo', 'Dias', 'Situação'],
             rows: wk.stuck_bikes.slice(0, 20).map(b => [b.customer_name, b.plate, b.model, `${b.days_in_patio}d`, b.status])
           }
+        : wk.open_os.length > 0
+        ? {
+            type: 'table',
+            title: 'Ordens de Serviço em Aberto na Oficina',
+            columns: ['OS #', 'Cliente', 'Moto', 'Status', 'Total'],
+            rows: wk.open_os.slice(0, 20).map((o: any) => [String(o.id), o.customer_name || 'Cliente', o.moto_details || '-', o.status || 'Aberto', fmtBRL(o.total)])
+          }
         : null,
       modulesConsulted: ['Oficina & Pátio (Consulta Direta)'],
       domain: 'oficina'
     };
   }
 
-  // 3.3. Qual o total de contas atrasadas / vencidas?
+  // 3.3. Quais contas estão atrasadas / vencidas?
   if (/(total|quanto|quais).*(contas|boletos).*(atrasad|vencid)/.test(q)) {
     if (!canSeeFinancials) {
       return {
@@ -305,7 +331,7 @@ export function tryResolveZeroApiAnswer(params: {
     let rows: any[] = [];
     try {
       rows = db.prepare(`
-        SELECT id, fornecedor, valor, due_date, status, categoria
+        SELECT id, fornecedor, valor, due_date, status
         FROM accounts_payable
         WHERE user_id = ?
           AND LOWER(COALESCE(status, '')) NOT IN ('pago', 'paga', 'cancelado', 'cancelada')
@@ -323,8 +349,8 @@ export function tryResolveZeroApiAnswer(params: {
         ? {
             type: 'table',
             title: `Contas a Pagar — Vencimento ${targetDate}`,
-            columns: ['Fornecedor', 'Categoria', 'Vencimento', 'Valor'],
-            rows: rows.map(r => [r.fornecedor, r.categoria || '-', targetDate, fmtBRL(r.valor)])
+            columns: ['Fornecedor', 'Vencimento', 'Valor', 'Status'],
+            rows: rows.map(r => [r.fornecedor, targetDate, fmtBRL(r.valor), r.status || 'Pendente'])
           }
         : null,
       modulesConsulted: ['Contas a Pagar (Consulta Direta)'],
@@ -332,20 +358,44 @@ export function tryResolveZeroApiAnswer(params: {
     };
   }
 
-  // 3.6. Quantos produtos estão sem estoque?
-  if (/(quantos|quais).*(produtos|pecas|itens).*(sem estoque|zerad)/.test(q)) {
+  // 3.6. Quantos produtos estão com estoque zerado / sem estoque?
+  if (/(quantos|quais).*(produtos|pecas|itens).*(sem estoque|estoque zerado|zerad)/.test(q)) {
     const stock = analytics.getStockIntelligence(userId);
     return {
-      reply: `**Produtos sem Estoque (${today}):**\n- **Zerados:** ${stock.out_of_stock_count} de ${stock.total_products} produto(s)\n- **Abaixo do mínimo:** ${stock.low_stock_count}`,
+      reply: `**Produtos com Estoque Zerado (${today}):**\n- **Zerados:** ${stock.out_of_stock_count} de ${stock.total_products} produto(s)\n- **Abaixo do mínimo:** ${stock.low_stock_count}`,
       structuredData: stock.out_of_stock.length > 0
         ? {
             type: 'table',
-            title: 'Produtos Sem Estoque (Zerados)',
+            title: 'Produtos com Estoque Zerado',
             columns: ['Produto', 'SKU', 'Mínimo', 'Vendas 60d', 'Fornecedor'],
             rows: stock.out_of_stock.slice(0, 25).map(p => [p.description, p.sku, String(p.min_stock), String(p.sold_60d), p.supplier])
           }
         : null,
       modulesConsulted: ['Estoque (Consulta Direta)'],
+      domain: 'estoque'
+    };
+  }
+
+  // 3.6b. Quais produtos precisam de reposição?
+  if (/(quais|listar|mostre).*(produtos|pecas|itens).*(precisam de reposicao|reposicao|acabando|estoque baixo)/.test(q)) {
+    const stock = analytics.getStockIntelligence(userId);
+    return {
+      reply: `**Produtos que Precisam de Reposição (${today}):**\n- **Sem estoque (zerados):** ${stock.out_of_stock_count}\n- **Estoque baixo (≤ mínimo):** ${stock.low_stock_count}\n- **Itens na lista de reposição:** ${stock.shopping_list.length}${canSeeCosts ? `\n- **Custo estimado:** ${fmtBRL(stock.shopping_list_estimated_total)}` : ''}`,
+      structuredData: stock.shopping_list.length > 0
+        ? {
+            type: 'table',
+            title: 'Produtos para Reposição de Estoque',
+            columns: canSeeCosts
+              ? ['Produto', 'SKU', 'Atual', 'Mínimo', 'Sugestão', 'Fornecedor', 'Custo Est.']
+              : ['Produto', 'SKU', 'Atual', 'Mínimo', 'Sugestão', 'Fornecedor'],
+            rows: stock.shopping_list.slice(0, 25).map(p =>
+              canSeeCosts
+                ? [p.description, p.sku, String(p.stock), String(p.min_stock), `${p.suggested_buy_qty} un`, p.supplier, p.estimated_cost !== null ? fmtBRL(p.estimated_cost) : 'Sem custo']
+                : [p.description, p.sku, String(p.stock), String(p.min_stock), `${p.suggested_buy_qty} un`, p.supplier]
+            )
+          }
+        : null,
+      modulesConsulted: ['Estoque & Reposição (Consulta Direta)'],
       domain: 'estoque'
     };
   }

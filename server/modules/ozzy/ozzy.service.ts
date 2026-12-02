@@ -2,7 +2,7 @@
 import type Database from 'better-sqlite3';
 import { randomUUID } from 'crypto';
 import { GoogleGenAI } from '@google/genai';
-import { OzzyAnalyticsEngine } from './ozzy.analytics.js';
+import { OzzyAnalyticsEngine, getBrasiliaYMD, addDaysYMD } from './ozzy.analytics.js';
 import { OZZY_KNOWLEDGE_CATEGORIES } from './ozzy.migration.js';
 import {
   decryptApiKey,
@@ -42,14 +42,7 @@ function fmtBRL(v: number): string {
 }
 
 function getTodayYMD(): string {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
-
-function addDaysYMD(ymd: string, days: number): string {
-  const d = new Date(`${ymd}T12:00:00`);
-  d.setDate(d.getDate() + days);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return getBrasiliaYMD();
 }
 
 export function suggestCategoryForText(text: string): string {
@@ -380,15 +373,39 @@ export class OzzyService {
     // =========================================================================
     // 1. RESPOSTA DIRETA ZERO-API (0 TOKENS OPENAI — CONSULTA REAL AO SQLITE)
     // =========================================================================
-    const directAnswer = tryResolveZeroApiAnswer({
-      db: this.db,
-      analytics: this.analytics,
-      userId: params.userId,
-      message: params.message,
-      mode,
-      canSeeFinancials,
-      canSeeCosts
-    });
+    let directAnswer = null;
+    try {
+      directAnswer = tryResolveZeroApiAnswer({
+        db: this.db,
+        analytics: this.analytics,
+        userId: params.userId,
+        message: params.message,
+        mode,
+        canSeeFinancials,
+        canSeeCosts
+      });
+    } catch (localErr: any) {
+      const cleanLocalErr = sanitizeOpenAIError(localErr);
+      console.error('[Ozzy Zero-API Error]:', cleanLocalErr);
+      this.logTelemetry(
+        params.userId,
+        'local_query_error',
+        plan.domains[0] || 'local',
+        0,
+        false,
+        cleanLocalErr,
+        params.actorName,
+        {
+          provider: 'local',
+          model: 'zero-api-local',
+          processingMode: 'LOCAL_ZERO_API',
+          questionPreview: params.message,
+          responseTimeMs: Date.now() - startedAtMs,
+          isBillableApi: false
+        }
+      );
+      directAnswer = null;
+    }
 
     if (directAnswer) {
       reply = directAnswer.reply;

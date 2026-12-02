@@ -1,5 +1,6 @@
 // server/modules/ozzy/ozzy.analytics.ts
-// Consultas determinísticas, parametrizadas e seguras (ZERO SQL arbitrário da IA)
+// Consultas determinísticas, parametrizadas e 100% compatíveis com o schema real do SQLite Kombat Moto Peças.
+// Utiliza fuso oficial de Brasília (America/Sao_Paulo) e tabela real sale_items.
 import type Database from 'better-sqlite3';
 import { randomUUID } from 'crypto';
 
@@ -8,58 +9,161 @@ function roundCents(v: number): number {
   return Math.round((v + Number.EPSILON) * 100) / 100;
 }
 
-function getTodayYMD(): string {
-  const now = new Date();
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+/**
+ * Retorna a data atual no fuso oficial de Brasília (America/Sao_Paulo) no formato YYYY-MM-DD,
+ * mesmo quando o servidor roda em UTC (ex: Railway).
+ */
+export function getBrasiliaYMD(refDate: Date = new Date()): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).formatToParts(refDate);
+    const y = parts.find(p => p.type === 'year')?.value;
+    const m = parts.find(p => p.type === 'month')?.value;
+    const d = parts.find(p => p.type === 'day')?.value;
+    if (y && m && d) return `${y}-${m}-${d}`;
+  } catch {}
+  const brt = new Date(refDate.getTime() - 3 * 60 * 60 * 1000);
+  return brt.toISOString().slice(0, 10);
 }
 
-function addDaysYMD(ymd: string, days: number): string {
-  const d = new Date(`${ymd}T12:00:00`);
+/**
+ * Converte qualquer timestamp ISO/SQLite armazenado em `sales.date` para YYYY-MM-DD em Brasília.
+ */
+function toBrasiliaYMDFromStored(raw?: string | null): string {
+  if (!raw) return '';
+  const s = String(raw).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const parsed = new Date(s);
+  if (!Number.isNaN(parsed.getTime())) {
+    return getBrasiliaYMD(parsed);
+  }
+  return s.slice(0, 10);
+}
+
+export function addDaysYMD(ymd: string, days: number): string {
+  const d = new Date(`${ymd}T12:00:00-03:00`);
   d.setDate(d.getDate() + days);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return getBrasiliaYMD(d);
 }
 
 function getMonthBounds(offsetMonths = 0): { start: string; end: string; label: string } {
-  const now = new Date();
-  const d = new Date(now.getFullYear(), now.getMonth() + offsetMonths, 1);
-  const start = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
-  const lastDay = new Date(d.getFullYear(), d.getMonth() + 1, 0);
-  const end = `${lastDay.getFullYear()}-${String(lastDay.getMonth() + 1).padStart(2, '0')}-${String(lastDay.getDate()).padStart(2, '0')}`;
-  const label = `${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+  const todayBrt = getBrasiliaYMD();
+  const [yStr, mStr] = todayBrt.split('-');
+  const d = new Date(Number(yStr), Number(mStr) - 1 + offsetMonths, 1);
+  const y = d.getFullYear();
+  const m = d.getMonth() + 1;
+  const lastDay = new Date(y, m, 0).getDate();
+  const start = `${y}-${String(m).padStart(2, '0')}-01`;
+  const end = `${y}-${String(m).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+  const label = `${String(m).padStart(2, '0')}/${y}`;
   return { start, end, label };
 }
 
 export class OzzyAnalyticsEngine {
+  private tableColsCache = new Map<string, Set<string>>();
+
   constructor(private db: Database.Database) {}
 
+  private hasColumn(table: string, col: string): boolean {
+    let cols = this.tableColsCache.get(table);
+    if (!cols) {
+      cols = new Set<string>();
+      try {
+        const info = this.db.prepare(`PRAGMA table_info(${table})`).all() as any[];
+        for (const r of info) cols.add(String(r.name));
+      } catch {}
+      this.tableColsCache.set(table, cols);
+    }
+    return cols.has(col);
+  }
+
+  private hasTable(table: string): boolean {
+    try {
+      const r = this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(table);
+      return Boolean(r);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Identifica se uma venda é Ordem de Serviço (Oficina) usando o schema real (`type = 'Oficina'` ou `is_os = 1`).
+   */
+  private isRowOS(r: any): boolean {
+    if (Number(r?.is_os) === 1) return true;
+    const t = String(r?.type || '').toLowerCase();
+    return t.includes('oficina') || t === 'os';
+  }
+
+  private isRowCancelled(r: any): boolean {
+    const s = String(r?.status || '').toLowerCase();
+    const ps = String(r?.payment_status || '').toLowerCase();
+    return s.includes('cancelad') || ps.includes('cancelad');
+  }
+
   getSalesSummary(userId: number, startDate: string, endDate: string) {
-    const rows = this.db.prepare(`
-      SELECT id, date, total, labor_value, commission, payment_method, payment_status, status, is_os, customer_name
+    const hasIsOs = this.hasColumn('sales', 'is_os');
+    const hasType = this.hasColumn('sales', 'type');
+    const hasStatus = this.hasColumn('sales', 'status');
+
+    const selectCols = [
+      'id',
+      'date',
+      'total',
+      'labor_value',
+      'commission',
+      'payment_method',
+      'payment_status',
+      'customer_name',
+      hasStatus ? 'status' : "'' as status",
+      hasType ? 'type' : "'Balcão' as type",
+      hasIsOs ? 'is_os' : '0 as is_os'
+    ].join(', ');
+
+    // Busca com margem de +-1 dia em UTC e filtra exatamente pelo calendário de Brasília
+    const queryStart = addDaysYMD(startDate, -1);
+    const queryEnd = addDaysYMD(endDate, 1);
+
+    const rawRows = this.db.prepare(`
+      SELECT ${selectCols}
       FROM sales
       WHERE user_id = ?
-        AND COALESCE(status, '') != 'Cancelado'
-        AND date(date) >= date(?)
-        AND date(date) <= date(?)
+        AND substr(date, 1, 10) >= ?
+        AND substr(date, 1, 10) <= ?
       ORDER BY date DESC
-    `).all(userId, startDate, endDate) as any[];
+    `).all(userId, queryStart, queryEnd) as any[];
+
+    const rows = rawRows.filter(r => {
+      if (this.isRowCancelled(r)) return false;
+      const brtDay = toBrasiliaYMDFromStored(r.date);
+      return brtDay >= startDate && brtDay <= endDate;
+    });
 
     let grossRevenue = 0;
     let receivedAmount = 0;
     let pendingAmount = 0;
     let laborRevenue = 0;
     let totalCommission = 0;
+    let osCount = 0;
+    let pdvCount = 0;
     const byPaymentMethod = new Map<string, { method: string; count: number; total: number }>();
 
     for (const r of rows) {
       const tot = roundCents(Number(r.total) || 0);
       grossRevenue = roundCents(grossRevenue + tot);
-      if (String(r.payment_status || '').toLowerCase() === 'pago') {
+      if (['pago', 'paga'].includes(String(r.payment_status || '').toLowerCase())) {
         receivedAmount = roundCents(receivedAmount + tot);
       } else {
         pendingAmount = roundCents(pendingAmount + tot);
       }
       laborRevenue = roundCents(laborRevenue + (Number(r.labor_value) || 0));
       totalCommission = roundCents(totalCommission + (Number(r.commission) || 0));
+      if (this.isRowOS(r)) osCount++;
+      else pdvCount++;
 
       const pm = r.payment_method || 'Não informado';
       const cur = byPaymentMethod.get(pm) || { method: pm, count: 0, total: 0 };
@@ -71,8 +175,8 @@ export class OzzyAnalyticsEngine {
     return {
       period: { startDate, endDate },
       sales_count: rows.length,
-      os_count: rows.filter(r => Number(r.is_os) === 1).length,
-      pdv_count: rows.filter(r => Number(r.is_os) !== 1).length,
+      os_count: osCount,
+      pdv_count: pdvCount,
       gross_revenue: grossRevenue,
       received_amount: receivedAmount,
       pending_amount: pendingAmount,
@@ -105,15 +209,16 @@ export class OzzyAnalyticsEngine {
     const bounds = getMonthBounds(0);
     const sDate = startDate || bounds.start;
     const eDate = endDate || bounds.end;
-    const today = getTodayYMD();
+    const today = getBrasiliaYMD();
 
     const sales = this.getSalesSummary(userId, sDate, eDate);
 
-    // Contas a Pagar
+    // Contas a Pagar (compatível com schema real com ou sem coluna categoria)
     let payables: any[] = [];
     try {
+      const hasCat = this.hasColumn('accounts_payable', 'categoria');
       payables = this.db.prepare(`
-        SELECT id, fornecedor, valor, due_date, status, categoria
+        SELECT id, fornecedor, valor, due_date, status, ${hasCat ? 'categoria' : "'' as categoria"}
         FROM accounts_payable
         WHERE user_id = ?
       `).all(userId) as any[];
@@ -124,37 +229,86 @@ export class OzzyAnalyticsEngine {
     const totalToPay = roundCents(openPayables.reduce((a, b) => a + (Number(b.valor) || 0), 0));
     const totalOverdueToPay = roundCents(overduePayables.reduce((a, b) => a + (Number(b.valor) || 0), 0));
 
-    // Contas a Receber / Fiado (sales com payment_status != Pago ou tabela credit)
-    let openReceivables: any[] = [];
+    // Contas a Receber / Fiado (unifica tabela credit em aberto + vendas pendentes sem credit)
+    const debtorsMap = new Map<string, { customer_id: any; customer_name: string; count: number; total_due: number; oldest_date: string }>();
+    let openReceivableCount = 0;
+    let totalToReceive = 0;
+
+    if (this.hasTable('credit')) {
+      try {
+        const hasPaidVal = this.hasColumn('credit', 'paid_value');
+        const creditRows = this.db.prepare(`
+          SELECT cr.id, cr.customer_id, COALESCE(c.name, 'Cliente') as customer_name,
+                 cr.original_value, ${hasPaidVal ? 'COALESCE(cr.paid_value, 0)' : '0'} as paid_value,
+                 cr.due_date, cr.status
+          FROM credit cr
+          LEFT JOIN customers c ON c.id = cr.customer_id
+          WHERE cr.user_id = ?
+            AND LOWER(COALESCE(cr.status, '')) NOT IN ('pago', 'paga', 'cancelado', 'cancelada', 'estornado')
+          ORDER BY cr.due_date ASC
+        `).all(userId) as any[];
+
+        for (const r of creditRows) {
+          const bal = roundCents(Math.max(0, (Number(r.original_value) || 0) - (Number(r.paid_value) || 0)));
+          if (bal <= 0) continue;
+          openReceivableCount++;
+          totalToReceive = roundCents(totalToReceive + bal);
+          const key = String(r.customer_id || r.customer_name);
+          const dStr = String(r.due_date || '').slice(0, 10);
+          const cur = debtorsMap.get(key) || {
+            customer_id: r.customer_id,
+            customer_name: r.customer_name,
+            count: 0,
+            total_due: 0,
+            oldest_date: dStr
+          };
+          cur.count += 1;
+          cur.total_due = roundCents(cur.total_due + bal);
+          if (dStr && (!cur.oldest_date || dStr < cur.oldest_date)) cur.oldest_date = dStr;
+          debtorsMap.set(key, cur);
+        }
+      } catch {}
+    }
+
+    // Complementa com vendas pendentes que não estejam na tabela credit
     try {
-      openReceivables = this.db.prepare(`
+      const hasSaleIdOnCredit = this.hasTable('credit') && this.hasColumn('credit', 'sale_id');
+      const notInCredit = hasSaleIdOnCredit
+        ? "AND NOT EXISTS (SELECT 1 FROM credit cr WHERE cr.sale_id = s.id)"
+        : "";
+      const openSales = this.db.prepare(`
         SELECT s.id, s.customer_id, COALESCE(c.name, s.customer_name, 'Cliente') as customer_name,
-               s.total, s.date, s.payment_status, s.payment_method
+               s.total, s.date, s.payment_status, s.status
         FROM sales s
         LEFT JOIN customers c ON c.id = s.customer_id
         WHERE s.user_id = ?
           AND COALESCE(s.status, '') != 'Cancelado'
-          AND LOWER(COALESCE(s.payment_status, '')) NOT IN ('pago', 'paga')
+          AND LOWER(COALESCE(s.payment_status, '')) NOT IN ('pago', 'paga', 'cancelado', 'cancelada')
+          ${notInCredit}
         ORDER BY s.date ASC
       `).all(userId) as any[];
+
+      for (const r of openSales) {
+        const tot = roundCents(Number(r.total) || 0);
+        if (tot <= 0) continue;
+        openReceivableCount++;
+        totalToReceive = roundCents(totalToReceive + tot);
+        const key = String(r.customer_id || r.customer_name);
+        const dStr = toBrasiliaYMDFromStored(r.date);
+        const cur = debtorsMap.get(key) || {
+          customer_id: r.customer_id,
+          customer_name: r.customer_name,
+          count: 0,
+          total_due: 0,
+          oldest_date: dStr
+        };
+        cur.count += 1;
+        cur.total_due = roundCents(cur.total_due + tot);
+        if (dStr && (!cur.oldest_date || dStr < cur.oldest_date)) cur.oldest_date = dStr;
+        debtorsMap.set(key, cur);
+      }
     } catch {}
 
-    const debtorsMap = new Map<string, { customer_id: any; customer_name: string; count: number; total_due: number; oldest_date: string }>();
-    for (const r of openReceivables) {
-      const key = String(r.customer_id || r.customer_name);
-      const cur = debtorsMap.get(key) || {
-        customer_id: r.customer_id,
-        customer_name: r.customer_name,
-        count: 0,
-        total_due: 0,
-        oldest_date: String(r.date || '').slice(0, 10)
-      };
-      cur.count += 1;
-      cur.total_due = roundCents(cur.total_due + (Number(r.total) || 0));
-      debtorsMap.set(key, cur);
-    }
-
-    const totalToReceive = roundCents(openReceivables.reduce((a, b) => a + (Number(b.total) || 0), 0));
     const overdueCutoff = addDaysYMD(today, -30);
     const lateDebtors = Array.from(debtorsMap.values())
       .filter(d => d.oldest_date && d.oldest_date <= overdueCutoff)
@@ -163,25 +317,29 @@ export class OzzyAnalyticsEngine {
     // Repasses aos mecânicos pendentes
     let mechanicPayoutsSummary: any[] = [];
     try {
+      const hasIsOs = this.hasColumn('sales', 'is_os');
+      const osFilter = hasIsOs ? "(is_os = 1 OR LOWER(COALESCE(type, '')) = 'oficina')" : "LOWER(COALESCE(type, '')) = 'oficina'";
       const mechs = this.db.prepare("SELECT id, name FROM mechanics WHERE user_id = ?").all(userId) as any[];
       for (const m of mechs) {
         const osComm = (this.db.prepare(`
           SELECT COALESCE(SUM(commission), 0) as total
           FROM sales
-          WHERE user_id = ? AND is_os = 1 AND mechanic_id = ?
+          WHERE user_id = ? AND ${osFilter} AND mechanic_id = ?
             AND COALESCE(status, '') != 'Cancelado'
-            AND date(date) >= date(?) AND date(date) <= date(?)
+            AND substr(date, 1, 10) >= ? AND substr(date, 1, 10) <= ?
         `).get(userId, m.id, sDate, eDate) as any)?.total || 0;
 
         let paid = 0;
-        try {
-          paid = (this.db.prepare(`
-            SELECT COALESCE(SUM(amount), 0) as total
-            FROM service_commission_payments
-            WHERE user_id = ? AND mechanic_id = ? AND type = 'PAGAMENTO'
-              AND date(created_at) >= date(?) AND date(created_at) <= date(?)
-          `).get(userId, m.id, sDate, eDate) as any)?.total || 0;
-        } catch {}
+        if (this.hasTable('service_commission_payments')) {
+          try {
+            paid = (this.db.prepare(`
+              SELECT COALESCE(SUM(amount), 0) as total
+              FROM service_commission_payments
+              WHERE user_id = ? AND mechanic_id = ? AND type = 'PAGAMENTO'
+                AND substr(created_at, 1, 10) >= ? AND substr(created_at, 1, 10) <= ?
+            `).get(userId, m.id, sDate, eDate) as any)?.total || 0;
+          } catch {}
+        }
 
         mechanicPayoutsSummary.push({
           mechanic_id: m.id,
@@ -206,7 +364,7 @@ export class OzzyAnalyticsEngine {
           .slice(0, 10)
       },
       accounts_receivable: {
-        open_count: openReceivables.length,
+        open_count: openReceivableCount,
         total_open: totalToReceive,
         debtors: Array.from(debtorsMap.values()).sort((a, b) => b.total_due - a.total_due).slice(0, 20),
         late_debtors: lateDebtors.slice(0, 20)
@@ -216,37 +374,86 @@ export class OzzyAnalyticsEngine {
     };
   }
 
+  /**
+   * Lê quantidades vendidas nos últimos N dias usando `sale_items` (schema real) com fallback para `sales.items` (testes).
+   */
+  private getSoldQuantityMap(userId: number, days = 60): Map<string, { qty: number; revenue: number; description: string }> {
+    const since = addDaysYMD(getBrasiliaYMD(), -Math.max(1, days));
+    const agg = new Map<string, { qty: number; revenue: number; description: string }>();
+
+    if (this.hasTable('sale_items')) {
+      try {
+        const rows = this.db.prepare(`
+          SELECT si.product_id, si.description, si.quantity, si.price, si.type
+          FROM sale_items si
+          JOIN sales s ON s.id = si.sale_id
+          WHERE s.user_id = ?
+            AND COALESCE(s.status, '') != 'Cancelado'
+            AND substr(s.date, 1, 10) >= ?
+        `).all(userId, since) as any[];
+
+        for (const it of rows) {
+          const t = String(it.type || '').toLowerCase();
+          if (t.includes('servi')) continue;
+          const qty = Number(it.quantity) || 1;
+          const rev = roundCents((Number(it.price) || 0) * qty);
+          const key = it.product_id ? `id:${it.product_id}` : `desc:${String(it.description || '').toLowerCase()}`;
+          const cur = agg.get(key) || { qty: 0, revenue: 0, description: String(it.description || 'Item') };
+          cur.qty += qty;
+          cur.revenue = roundCents(cur.revenue + rev);
+          agg.set(key, cur);
+        }
+        return agg;
+      } catch {}
+    }
+
+    if (this.hasColumn('sales', 'items')) {
+      try {
+        const recentSales = this.db.prepare(`
+          SELECT items FROM sales
+          WHERE user_id = ? AND COALESCE(status, '') != 'Cancelado' AND substr(date, 1, 10) >= ?
+        `).all(userId, since) as any[];
+
+        for (const s of recentSales) {
+          try {
+            const items = typeof s.items === 'string' ? JSON.parse(s.items) : [];
+            if (!Array.isArray(items)) continue;
+            for (const it of items) {
+              const t = String(it?.type || '').toLowerCase();
+              if (t.includes('servi')) continue;
+              const qty = Number(it.quantity) || 1;
+              const price = Number(it.price ?? it.unit_value ?? 0) || 0;
+              const rev = roundCents(Number(it.total ?? price * qty) || 0);
+              const key = it.product_id ? `id:${it.product_id}` : `desc:${String(it.description || '').toLowerCase()}`;
+              const cur = agg.get(key) || { qty: 0, revenue: 0, description: String(it.description || 'Item') };
+              cur.qty += qty;
+              cur.revenue = roundCents(cur.revenue + rev);
+              agg.set(key, cur);
+            }
+          } catch {}
+        }
+      } catch {}
+    }
+
+    return agg;
+  }
+
   getStockIntelligence(userId: number) {
+    const hasMinStock = this.hasColumn('products', 'min_stock');
     const products = this.db.prepare(`
-      SELECT id, description, sku, barcode, stock, COALESCE(min_stock, 3) as min_stock,
+      SELECT id, description, sku, barcode, stock,
+             ${hasMinStock ? 'COALESCE(min_stock, 3)' : '3'} as min_stock,
              purchase_price, sale_price, distributor, brand, category
       FROM products
       WHERE user_id = ?
       ORDER BY stock ASC, description ASC
     `).all(userId) as any[];
 
-    // Histórico de vendas dos últimos 60 dias por produto
-    const since60 = addDaysYMD(getTodayYMD(), -60);
-    const recentSales = this.db.prepare(`
-      SELECT items FROM sales
-      WHERE user_id = ? AND COALESCE(status, '') != 'Cancelado' AND date(date) >= date(?)
-    `).all(userId, since60) as any[];
-
-    const soldQtyMap = new Map<string, number>();
-    for (const s of recentSales) {
-      try {
-        const items = typeof s.items === 'string' ? JSON.parse(s.items) : [];
-        for (const it of items) {
-          if (it.type === 'service') continue;
-          const qty = Number(it.quantity) || 1;
-          const keyId = it.product_id ? `id:${it.product_id}` : `desc:${String(it.description || '').toLowerCase()}`;
-          soldQtyMap.set(keyId, (soldQtyMap.get(keyId) || 0) + qty);
-        }
-      } catch {}
-    }
+    const soldMap = this.getSoldQuantityMap(userId, 60);
 
     const enriched = products.map(p => {
-      const sold60 = soldQtyMap.get(`id:${p.id}`) || soldQtyMap.get(`desc:${String(p.description || '').toLowerCase()}`) || 0;
+      const soldEntry = soldMap.get(`id:${p.id}`) || soldMap.get(`desc:${String(p.description || '').toLowerCase()}`);
+      const sold60 = soldEntry?.qty || 0;
       const minStock = Math.max(1, Number(p.min_stock) || 3);
       const curStock = Number(p.stock) || 0;
       const targetStock = Math.max(minStock * 2, sold60);
@@ -297,42 +504,54 @@ export class OzzyAnalyticsEngine {
 
     // Agendamentos & Pátio
     let patioItems: any[] = [];
-    try {
-      const ags = this.db.prepare(`
-        SELECT a.*, c.name as customer_name, m.model as moto_model, m.plate as moto_plate
-        FROM agendamentos a
-        LEFT JOIN customers c ON c.id = a.cliente_id
-        LEFT JOIN motorcycles m ON m.id = a.motorcycle_id
-        WHERE a.user_id = ? AND COALESCE(a.status, '') NOT IN ('ENTREGUE / FINALIZADA', 'CANCELADO')
-        ORDER BY COALESCE(a.data_entrada, a.data_agendamento) ASC
-      `).all(userId) as any[];
+    if (this.hasTable('agendamentos')) {
+      try {
+        const ags = this.db.prepare(`
+          SELECT a.*, c.name as customer_name, m.model as moto_model, m.plate as moto_plate
+          FROM agendamentos a
+          LEFT JOIN customers c ON c.id = a.cliente_id
+          LEFT JOIN motorcycles m ON m.id = a.motorcycle_id
+          WHERE a.user_id = ? AND COALESCE(a.status, '') NOT IN ('ENTREGUE / FINALIZADA', 'CANCELADO')
+          ORDER BY COALESCE(a.data_entrada, a.data_agendamento) ASC
+        `).all(userId) as any[];
 
-      patioItems = ags.map(a => {
-        const refDate = a.data_entrada || a.data_agendamento || a.created_at;
-        const diffDays = refDate ? Math.max(0, Math.floor((today.getTime() - new Date(refDate).getTime()) / (1000 * 60 * 60 * 24))) : 0;
-        return {
-          id: a.id,
-          customer_name: a.customer_name || 'Cliente',
-          plate: a.moto_plate || 'Sem placa',
-          model: a.moto_model || 'Moto não informada',
-          days_in_patio: diffDays,
-          status: a.status || 'AGENDADO',
-          date: a.data_agendamento
-        };
-      });
-    } catch {}
+        patioItems = ags.map(a => {
+          const refDate = a.data_entrada || a.data_agendamento || a.created_at;
+          const diffDays = refDate ? Math.max(0, Math.floor((today.getTime() - new Date(refDate).getTime()) / (1000 * 60 * 60 * 24))) : 0;
+          return {
+            id: a.id,
+            customer_name: a.customer_name || 'Cliente',
+            plate: a.moto_plate || 'Sem placa',
+            model: a.moto_model || 'Moto não informada',
+            days_in_patio: diffDays,
+            status: a.status || 'AGENDADO',
+            date: a.data_agendamento
+          };
+        });
+      } catch {}
+    }
 
-    // OS Abertas / Em andamento / Prontas
+    // OS Abertas / Em andamento / Prontas (compatível com type = 'Oficina' OU is_os = 1)
+    const hasIsOs = this.hasColumn('sales', 'is_os');
+    const hasType = this.hasColumn('sales', 'type');
+    const osWhere = hasIsOs && hasType
+      ? "(is_os = 1 OR LOWER(COALESCE(type, '')) = 'oficina')"
+      : hasIsOs
+        ? "is_os = 1"
+        : hasType
+          ? "LOWER(COALESCE(type, '')) = 'oficina'"
+          : "1 = 0";
+
     const osRows = this.db.prepare(`
       SELECT id, customer_name, moto_details, status, payment_status, total, date, mechanic_name
       FROM sales
-      WHERE user_id = ? AND is_os = 1 AND COALESCE(status, '') != 'Cancelado'
+      WHERE user_id = ? AND ${osWhere} AND COALESCE(status, '') != 'Cancelado'
       ORDER BY date DESC
       LIMIT 100
     `).all(userId) as any[];
 
-    const openOS = osRows.filter(o => !['Entregue', 'Finalizado', 'Concluído'].includes(o.status || ''));
-    const readyOS = osRows.filter(o => o.status === 'Pronto');
+    const openOS = osRows.filter(o => !['entregue', 'finalizado', 'concluído', 'concluido'].includes(String(o.status || '').toLowerCase()));
+    const readyOS = osRows.filter(o => String(o.status || '').toLowerCase() === 'pronto');
     const stuckBikes = patioItems.filter(p => p.days_in_patio >= minPatioDays).sort((a, b) => b.days_in_patio - a.days_in_patio);
     const longestInPatio = patioItems.length > 0 ? [...patioItems].sort((a, b) => b.days_in_patio - a.days_in_patio)[0] : null;
 
@@ -347,28 +566,34 @@ export class OzzyAnalyticsEngine {
     };
   }
 
-  /**
-   * Série diária de faturamento (para gráficos e relatórios financeiros).
-   */
   getDailySalesSeries(userId: number, days = 14) {
-    const today = getTodayYMD();
+    const today = getBrasiliaYMD();
     const startDate = addDaysYMD(today, -(Math.max(1, days) - 1));
+    const queryStart = addDaysYMD(startDate, -1);
+    const queryEnd = addDaysYMD(today, 1);
+
     const rows = this.db.prepare(`
-      SELECT substr(date, 1, 10) as day,
-             COUNT(*) as sales_count,
-             COALESCE(SUM(total), 0) as gross_revenue,
-             COALESCE(SUM(CASE WHEN LOWER(COALESCE(payment_status, '')) IN ('pago', 'paga') THEN total ELSE 0 END), 0) as received_amount
+      SELECT date, total, payment_status, status
       FROM sales
       WHERE user_id = ?
-        AND COALESCE(status, '') != 'Cancelado'
-        AND date(date) >= date(?)
-        AND date(date) <= date(?)
-      GROUP BY substr(date, 1, 10)
-      ORDER BY day ASC
-    `).all(userId, startDate, today) as any[];
+        AND substr(date, 1, 10) >= ?
+        AND substr(date, 1, 10) <= ?
+    `).all(userId, queryStart, queryEnd) as any[];
 
-    const byDay = new Map<string, any>();
-    for (const r of rows) byDay.set(String(r.day), r);
+    const byDay = new Map<string, { sales_count: number; gross_revenue: number; received_amount: number }>();
+    for (const r of rows) {
+      if (this.isRowCancelled(r)) continue;
+      const d = toBrasiliaYMDFromStored(r.date);
+      if (d < startDate || d > today) continue;
+      const cur = byDay.get(d) || { sales_count: 0, gross_revenue: 0, received_amount: 0 };
+      const tot = roundCents(Number(r.total) || 0);
+      cur.sales_count += 1;
+      cur.gross_revenue = roundCents(cur.gross_revenue + tot);
+      if (['pago', 'paga'].includes(String(r.payment_status || '').toLowerCase())) {
+        cur.received_amount = roundCents(cur.received_amount + tot);
+      }
+      byDay.set(d, cur);
+    }
 
     const series: Array<{ date: string; label: string; sales_count: number; gross_revenue: number; received_amount: number }> = [];
     for (let i = 0; i < days; i++) {
@@ -391,9 +616,6 @@ export class OzzyAnalyticsEngine {
     };
   }
 
-  /**
-   * Série mensal de faturamento (últimos N meses).
-   */
   getMonthlyRevenueSeries(userId: number, months = 6) {
     const series: Array<{ month: string; gross_revenue: number; received_amount: number; sales_count: number }> = [];
     for (let m = -(months - 1); m <= 0; m++) {
@@ -409,14 +631,16 @@ export class OzzyAnalyticsEngine {
     return series;
   }
 
-  /**
-   * Histórico detalhado de vendas e OS com filtro por cliente, período ou tipo.
-   */
   getSalesHistory(userId: number, opts: { search?: string; startDate?: string; endDate?: string; onlyOS?: boolean; status?: string; limit?: number } = {}) {
     const limit = Math.min(100, Math.max(1, Number(opts.limit || 25)));
+    const hasIsOs = this.hasColumn('sales', 'is_os');
+    const hasType = this.hasColumn('sales', 'type');
     let sql = `
       SELECT s.id, s.date, COALESCE(c.name, s.customer_name, 'Cliente Balcão') as customer_name,
-             s.total, s.labor_value, s.payment_method, s.payment_status, s.status, s.is_os, s.moto_details, s.mechanic_name
+             s.total, s.labor_value, s.payment_method, s.payment_status, s.status,
+             ${hasType ? 's.type' : "'Balcão' as type"},
+             ${hasIsOs ? 's.is_os' : '0 as is_os'},
+             s.moto_details, s.mechanic_name
       FROM sales s
       LEFT JOIN customers c ON c.id = s.customer_id
       WHERE s.user_id = ? AND COALESCE(s.status, '') != 'Cancelado'
@@ -424,15 +648,23 @@ export class OzzyAnalyticsEngine {
     const params: any[] = [userId];
 
     if (opts.startDate) {
-      sql += " AND date(s.date) >= date(?)";
-      params.push(opts.startDate);
+      sql += " AND substr(s.date, 1, 10) >= ?";
+      params.push(addDaysYMD(opts.startDate, -1));
     }
     if (opts.endDate) {
-      sql += " AND date(s.date) <= date(?)";
-      params.push(opts.endDate);
+      sql += " AND substr(s.date, 1, 10) <= ?";
+      params.push(addDaysYMD(opts.endDate, 1));
     }
     if (opts.onlyOS) {
-      sql += " AND s.is_os = 1";
+      if (hasIsOs && hasType) {
+        sql += " AND (s.is_os = 1 OR LOWER(COALESCE(s.type, '')) = 'oficina')";
+      } else if (hasIsOs) {
+        sql += " AND s.is_os = 1";
+      } else if (hasType) {
+        sql += " AND LOWER(COALESCE(s.type, '')) = 'oficina'";
+      } else {
+        sql += " AND 1 = 0";
+      }
     }
     if (opts.status) {
       sql += " AND LOWER(COALESCE(s.status, '')) LIKE ?";
@@ -448,30 +680,34 @@ export class OzzyAnalyticsEngine {
     params.push(limit);
 
     const rows = this.db.prepare(sql).all(...params) as any[];
-    return rows.map(r => ({
-      id: r.id,
-      date: String(r.date || '').slice(0, 10),
-      customer_name: r.customer_name,
-      type: Number(r.is_os) === 1 ? 'Ordem de Serviço' : 'Venda PDV',
-      moto_details: r.moto_details || '',
-      mechanic_name: r.mechanic_name || '',
-      payment_method: r.payment_method || 'Não informado',
-      payment_status: r.payment_status || 'Pago',
-      status: r.status || 'Concluído',
-      total: roundCents(Number(r.total) || 0),
-      labor_value: roundCents(Number(r.labor_value) || 0)
-    }));
+    return rows
+      .filter(r => {
+        const d = toBrasiliaYMDFromStored(r.date);
+        if (opts.startDate && d < opts.startDate) return false;
+        if (opts.endDate && d > opts.endDate) return false;
+        return true;
+      })
+      .map(r => ({
+        id: r.id,
+        date: toBrasiliaYMDFromStored(r.date),
+        customer_name: r.customer_name,
+        type: this.isRowOS(r) ? 'Ordem de Serviço' : 'Venda PDV',
+        moto_details: r.moto_details || '',
+        mechanic_name: r.mechanic_name || '',
+        payment_method: r.payment_method || 'Não informado',
+        payment_status: r.payment_status || 'Pago',
+        status: r.status || 'Concluído',
+        total: roundCents(Number(r.total) || 0),
+        labor_value: roundCents(Number(r.labor_value) || 0)
+      }));
   }
 
-  /**
-   * Busca parametrizada e segura de peças no estoque interno (para consulta de colaboradores).
-   * Oculta preço de custo se includeCost = false.
-   */
   searchInventoryProducts(userId: number, opts: { query?: string; onlyLowStock?: boolean; includeCost?: boolean; limit?: number } = {}) {
     const limit = Math.min(60, Math.max(1, Number(opts.limit || 25)));
+    const hasMinStock = this.hasColumn('products', 'min_stock');
     let sql = `
       SELECT id, description, sku, barcode, brand, category, application, location, distributor,
-             stock, COALESCE(min_stock, 3) as min_stock, purchase_price, sale_price
+             stock, ${hasMinStock ? 'COALESCE(min_stock, 3)' : '3'} as min_stock, purchase_price, sale_price
       FROM products
       WHERE user_id = ?
     `;
@@ -483,7 +719,7 @@ export class OzzyAnalyticsEngine {
       params.push(q, q, q, q, q);
     }
     if (opts.onlyLowStock) {
-      sql += " AND stock <= COALESCE(min_stock, 3)";
+      sql += hasMinStock ? " AND stock <= COALESCE(min_stock, 3)" : " AND stock <= 3";
     }
     sql += " ORDER BY stock ASC, description ASC LIMIT ?";
     params.push(limit);
@@ -509,17 +745,8 @@ export class OzzyAnalyticsEngine {
     }));
   }
 
-  /**
-   * Ranking real dos produtos mais vendidos no período informado.
-   */
   getTopSellingProducts(userId: number, days = 60, limit = 15) {
-    const since = addDaysYMD(getTodayYMD(), -Math.max(1, days));
-    const sales = this.db.prepare(`
-      SELECT items FROM sales
-      WHERE user_id = ? AND COALESCE(status, '') != 'Cancelado' AND date(date) >= date(?)
-    `).all(userId, since) as any[];
-
-    const agg = new Map<string, { description: string; sku: string; qty_sold: number; revenue: number; current_stock: number }>();
+    const soldMap = this.getSoldQuantityMap(userId, days);
     const productsById = new Map<number, any>();
     const productsByDesc = new Map<string, any>();
     const allProds = this.db.prepare("SELECT id, description, sku, stock, sale_price FROM products WHERE user_id = ?").all(userId) as any[];
@@ -528,97 +755,87 @@ export class OzzyAnalyticsEngine {
       productsByDesc.set(String(p.description || '').toLowerCase(), p);
     }
 
-    for (const s of sales) {
-      try {
-        const items = typeof s.items === 'string' ? JSON.parse(s.items) : [];
-        if (!Array.isArray(items)) continue;
-        for (const it of items) {
-          const t = String(it?.type || '').toLowerCase();
-          if (t.includes('servi')) continue;
-          const qty = Number(it?.quantity) || 1;
-          const price = Number(it?.price ?? it?.unit_value ?? 0) || 0;
-          const total = Number(it?.total ?? price * qty) || 0;
-          const prod = (it?.product_id && productsById.get(Number(it.product_id))) || productsByDesc.get(String(it?.description || '').toLowerCase());
-          const key = prod ? `id:${prod.id}` : `desc:${String(it?.description || '').toUpperCase()}`;
-          const cur = agg.get(key) || {
-            description: prod?.description || String(it?.description || 'Item'),
-            sku: prod?.sku || (prod?.id ? `#${prod.id}` : '-'),
-            qty_sold: 0,
-            revenue: 0,
-            current_stock: prod ? Number(prod.stock || 0) : 0
-          };
-          cur.qty_sold += qty;
-          cur.revenue = roundCents(cur.revenue + total);
-          agg.set(key, cur);
-        }
-      } catch {}
+    const list: Array<{ description: string; sku: string; qty_sold: number; revenue: number; current_stock: number }> = [];
+    for (const [key, val] of soldMap.entries()) {
+      const prod = key.startsWith('id:')
+        ? productsById.get(Number(key.slice(3)))
+        : productsByDesc.get(key.slice(5));
+      list.push({
+        description: prod?.description || val.description,
+        sku: prod?.sku || (prod?.id ? `#${prod.id}` : '-'),
+        qty_sold: val.qty,
+        revenue: val.revenue,
+        current_stock: prod ? Number(prod.stock || 0) : 0
+      });
     }
 
-    return Array.from(agg.values())
+    return list
       .sort((a, b) => b.qty_sold - a.qty_sold || b.revenue - a.revenue)
       .slice(0, limit);
   }
 
-  /**
-   * Clientes inadimplentes consolidados (combinando tabela credit vencida + vendas pendentes vencidas).
-   */
   getOverdueCustomersDetailed(userId: number) {
-    const today = getTodayYMD();
+    const today = getBrasiliaYMD();
     const byCust = new Map<string, { customer_id: any; customer_name: string; whatsapp: string; overdue_count: number; total_overdue: number; oldest_due_date: string }>();
 
-    // 1. Títulos na tabela credit vencidos e em aberto
-    try {
-      const creditRows = this.db.prepare(`
-        SELECT cr.id, cr.customer_id, COALESCE(c.name, 'Cliente') as customer_name,
-               COALESCE(c.whatsapp, c.phone, '') as whatsapp,
-               cr.original_value, COALESCE(cr.paid_value, 0) as paid_value,
-               cr.due_date, cr.status
-        FROM credit cr
-        LEFT JOIN customers c ON c.id = cr.customer_id
-        WHERE cr.user_id = ?
-          AND LOWER(COALESCE(cr.status, '')) NOT IN ('pago', 'paga', 'cancelado', 'estornado')
-          AND cr.due_date IS NOT NULL
-          AND substr(cr.due_date, 1, 10) < ?
-      `).all(userId, today) as any[];
+    if (this.hasTable('credit')) {
+      try {
+        const hasPaidVal = this.hasColumn('credit', 'paid_value');
+        const hasPhone = this.hasColumn('customers', 'phone');
+        const creditRows = this.db.prepare(`
+          SELECT cr.id, cr.customer_id, COALESCE(c.name, 'Cliente') as customer_name,
+                 COALESCE(c.whatsapp, ${hasPhone ? 'c.phone,' : ''} '') as whatsapp,
+                 cr.original_value, ${hasPaidVal ? 'COALESCE(cr.paid_value, 0)' : '0'} as paid_value,
+                 cr.due_date, cr.status
+          FROM credit cr
+          LEFT JOIN customers c ON c.id = cr.customer_id
+          WHERE cr.user_id = ?
+            AND LOWER(COALESCE(cr.status, '')) NOT IN ('pago', 'paga', 'cancelado', 'cancelada', 'estornado')
+            AND cr.due_date IS NOT NULL
+            AND substr(cr.due_date, 1, 10) < ?
+        `).all(userId, today) as any[];
 
-      for (const r of creditRows) {
-        const balance = roundCents(Math.max(0, (Number(r.original_value) || 0) - (Number(r.paid_value) || 0)));
-        if (balance <= 0) continue;
-        const key = r.customer_id ? `id:${r.customer_id}` : `name:${r.customer_name}`;
-        const due = String(r.due_date).slice(0, 10);
-        const cur = byCust.get(key) || {
-          customer_id: r.customer_id,
-          customer_name: r.customer_name,
-          whatsapp: r.whatsapp || '',
-          overdue_count: 0,
-          total_overdue: 0,
-          oldest_due_date: due
-        };
-        cur.overdue_count += 1;
-        cur.total_overdue = roundCents(cur.total_overdue + balance);
-        if (due < cur.oldest_due_date) cur.oldest_due_date = due;
-        byCust.set(key, cur);
-      }
-    } catch {}
+        for (const r of creditRows) {
+          const balance = roundCents(Math.max(0, (Number(r.original_value) || 0) - (Number(r.paid_value) || 0)));
+          if (balance <= 0) continue;
+          const key = r.customer_id ? `id:${r.customer_id}` : `name:${r.customer_name}`;
+          const due = String(r.due_date).slice(0, 10);
+          const cur = byCust.get(key) || {
+            customer_id: r.customer_id,
+            customer_name: r.customer_name,
+            whatsapp: r.whatsapp || '',
+            overdue_count: 0,
+            total_overdue: 0,
+            oldest_due_date: due
+          };
+          cur.overdue_count += 1;
+          cur.total_overdue = roundCents(cur.total_overdue + balance);
+          if (due < cur.oldest_due_date) cur.oldest_due_date = due;
+          byCust.set(key, cur);
+        }
+      } catch {}
+    }
 
-    // 2. Caso existam vendas pendentes sem registro correspondente em credit (mais antigas ou com due_date vencido)
     try {
       const cutoff30 = addDaysYMD(today, -30);
+      const hasSaleIdOnCredit = this.hasTable('credit') && this.hasColumn('credit', 'sale_id');
+      const notInCredit = hasSaleIdOnCredit ? "AND NOT EXISTS (SELECT 1 FROM credit cr WHERE cr.sale_id = s.id)" : "";
+      const hasPhone = this.hasColumn('customers', 'phone');
       const salesOpen = this.db.prepare(`
         SELECT s.id, s.customer_id, COALESCE(c.name, s.customer_name, 'Cliente') as customer_name,
-               COALESCE(c.whatsapp, c.phone, '') as whatsapp,
+               COALESCE(c.whatsapp, ${hasPhone ? 'c.phone,' : ''} '') as whatsapp,
                s.total, s.date, s.due_date
         FROM sales s
         LEFT JOIN customers c ON c.id = s.customer_id
         WHERE s.user_id = ?
           AND COALESCE(s.status, '') != 'Cancelado'
-          AND LOWER(COALESCE(s.payment_status, '')) NOT IN ('pago', 'paga')
-          AND NOT EXISTS (SELECT 1 FROM credit cr WHERE cr.sale_id = s.id)
+          AND LOWER(COALESCE(s.payment_status, '')) NOT IN ('pago', 'paga', 'cancelado', 'cancelada')
+          ${notInCredit}
       `).all(userId) as any[];
 
       for (const s of salesOpen) {
         const refDue = s.due_date ? String(s.due_date).slice(0, 10) : '';
-        const saleDay = String(s.date || '').slice(0, 10);
+        const saleDay = toBrasiliaYMDFromStored(s.date);
         const isLate = refDue ? refDue < today : (saleDay && saleDay <= cutoff30);
         if (!isLate) continue;
         const key = s.customer_id ? `id:${s.customer_id}` : `name:${s.customer_name}`;
@@ -646,10 +863,6 @@ export class OzzyAnalyticsEngine {
     };
   }
 
-  /**
-   * Consulta ESTRITAMENTE ISOLADA para Ozzy Virtual (atendimento ao cliente).
-   * NUNCA retorna custos, margens, comissões ou dados de outros clientes.
-   */
   getSafeVirtualCatalogSearch(userId: number, query: string) {
     const q = `%${query.trim().toLowerCase()}%`;
     const products = this.db.prepare(`
@@ -690,12 +903,9 @@ export class OzzyAnalyticsEngine {
     return row;
   }
 
-  /**
-   * Varredura proativa de alertas (roda em background e sob demanda).
-   */
   runAlertSweep(userId: number) {
     const rules = this.getAlertRules(userId);
-    const today = getTodayYMD();
+    const today = getBrasiliaYMD();
     const payableCutoff = addDaysYMD(today, Number(rules.payable_days_before ?? 2));
     const generated: any[] = [];
 
@@ -721,12 +931,11 @@ export class OzzyAnalyticsEngine {
       generated.push({ id, ...a });
     };
 
-    // 1. Contas a pagar vencidas ou próximas (padrão 2 dias antes)
     try {
       const payables = this.db.prepare(`
         SELECT id, fornecedor, valor, due_date, status
         FROM accounts_payable
-        WHERE user_id = ? AND LOWER(COALESCE(status, '')) NOT IN ('pago', 'paga', 'cancelado')
+        WHERE user_id = ? AND LOWER(COALESCE(status, '')) NOT IN ('pago', 'paga', 'cancelado', 'cancelada')
       `).all(userId) as any[];
 
       for (const p of payables) {
@@ -758,7 +967,6 @@ export class OzzyAnalyticsEngine {
       }
     } catch {}
 
-    // 2. Estoque zerado e baixo
     if (rules.low_stock_enabled) {
       const stock = this.getStockIntelligence(userId);
       if (stock.out_of_stock_count > 0) {
@@ -783,7 +991,6 @@ export class OzzyAnalyticsEngine {
       }
     }
 
-    // 3. Motos paradas no pátio acima do limite
     const workshop = this.getWorkshopIntelligence(userId, Number(rules.patio_max_days ?? 3));
     for (const bike of workshop.stuck_bikes.slice(0, 10)) {
       upsertAlert({
@@ -797,7 +1004,6 @@ export class OzzyAnalyticsEngine {
       });
     }
 
-    // 4. Clientes em atraso
     if (rules.overdue_customers_enabled) {
       const fin = this.getFinancialIntelligence(userId);
       if (fin.accounts_receivable.late_debtors.length > 0) {
