@@ -112,6 +112,7 @@ import { hasPermission, normalizeRole, isAdmin, canViewCostPrice } from './types
 import UserManagementModule from './components/UserManagementModule';
 import ProductRegistrationModalERP from './components/products/ProductRegistrationModalERP';
 import ProductVariantSelectorModal from './components/products/ProductVariantSelectorModal';
+import ServicesCenterModule from './components/services/ServicesCenterModule';
 
 import * as XLSX from 'xlsx';
 import { saveAs } from 'file-saver';
@@ -8072,7 +8073,7 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                 {activeTab === 'customers' && 'Gestão de Clientes'}
                 {activeTab === 'inventory' && 'Controle de Estoque'}
                 {activeTab === 'manual_inventory' && 'Contagem Rápida (Estoque)'}
-                {activeTab === 'services' && 'Cadastro de Serviços'}
+                {activeTab === 'services' && 'Central de Serviços e Mão de Obra'}
                 {activeTab === 'agendamentos' && 'Gestão da Oficina e Pátio'}
                 {activeTab === 'crm' && 'CRM de Vendas'}
                 {activeTab === 'cobranca' && 'Central de Cobrança'}
@@ -8164,7 +8165,13 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                   />
                 )}
                 {activeTab === 'manual_inventory' && renderManualInventory()}
-                {activeTab === 'services' && renderServices()}
+                {activeTab === 'services' && (
+                  <ServicesCenterModule
+                    mechanics={mechanics}
+                    formatBRL={formatBRL}
+                    onDataChanged={fetchData}
+                  />
+                )}
                 {activeTab === 'agendamentos' && (
                   <AgendamentosDashboard 
                     customers={customers}

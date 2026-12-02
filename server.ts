@@ -24,6 +24,9 @@ import { createPublicCatalogRouter, createAdminCatalogRouter } from "./server/mo
 import { runFeesMigration } from "./server/modules/fees/fees.migration.js";
 import { FeesService } from "./server/modules/fees/fees.service.js";
 import { createPublicFeesRouter, createAdminFeesRouter } from "./server/modules/fees/fees.routes.js";
+import { runServicesMigration } from "./server/modules/services/services.migration.js";
+import { ServicesService } from "./server/modules/services/services.service.js";
+import { createServicesCenterRouter } from "./server/modules/services/services.routes.js";
 import { Jimp } from "jimp";
 import jsQR from "jsqr";
 import { readBarcodesFromImageFile } from "zxing-wasm";
@@ -1773,6 +1776,17 @@ async function startServer() {
   app.use("/api/public/catalog", createPublicCatalogRouter(catalogService));
   app.use("/api/catalog/admin", createAdminCatalogRouter({
     service: catalogService,
+    authenticateToken,
+    requirePermission,
+    hasPermission
+  }));
+
+  // Central de Serviços e Mão de Obra — Kombat Moto Peças
+  const servicesMig = runServicesMigration(db);
+  console.log('[SERVICES CENTER MIGRATION]', JSON.stringify(servicesMig));
+  const servicesCenterService = new ServicesService(db);
+  app.use("/api/services-center", createServicesCenterRouter({
+    service: servicesCenterService,
     authenticateToken,
     requirePermission,
     hasPermission
@@ -6228,8 +6242,13 @@ ${promptText}`,
   });
 
   app.get("/api/registered_services", authenticateToken, (req, res) => {
-    const services = db.prepare("SELECT *, base_price as price FROM registered_services WHERE user_id = ?").all(req.user!.id);
-    res.json(services);
+    try {
+      const services = servicesCenterService.listServices(req.user!.id, { includeFinancials: true });
+      res.json(services);
+    } catch {
+      const services = db.prepare("SELECT *, base_price as price FROM registered_services WHERE user_id = ?").all(req.user!.id);
+      res.json(services);
+    }
   });
   app.post("/api/registered_services", authenticateToken, (req, res) => {
     try {

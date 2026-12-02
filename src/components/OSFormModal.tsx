@@ -1024,6 +1024,79 @@ export const OSFormModal: React.FC<OSFormModalProps> = ({
                       className="w-full pl-8 pr-3 py-2 bg-slate-800 border border-slate-700 rounded-xl text-sm font-black text-amber-400 outline-none focus:border-amber-500"
                     />
                   </div>
+
+                  {/* Seletor rápido de Serviços e Variações da Central de Serviços */}
+                  {registeredServices && registeredServices.length > 0 && (
+                    <div className="pt-2 border-t border-slate-800">
+                      <label className="block text-[10px] font-black uppercase tracking-wider text-rose-400 mb-1.5">
+                        + Adicionar Serviço / Variação Cadastrada
+                      </label>
+                      <select
+                        value=""
+                        onChange={e => {
+                          const rawVal = e.target.value;
+                          if (!rawVal) return;
+                          const [srvIdStr, varIdStr] = rawVal.split(':');
+                          const srv = registeredServices.find((s: any) => String(s.id) === srvIdStr);
+                          if (!srv) return;
+                          const variant = varIdStr
+                            ? (srv.variants || []).find((v: any) => String(v.id) === varIdStr)
+                            : null;
+
+                          const itemPrice = variant ? Number(variant.sale_price || 0) : Number(srv.base_price ?? srv.price ?? 0);
+                          const itemDesc = variant
+                            ? `${srv.name} — ${variant.application_label || `${variant.brand || ''} ${variant.model || ''}`.trim()}`
+                            : srv.name;
+
+                          setOsForm(prev => ({
+                            ...prev,
+                            items: [
+                              ...(prev.items || []),
+                              {
+                                description: itemDesc,
+                                quantity: 1,
+                                price: itemPrice,
+                                type: 'service',
+                                service_id: srv.id,
+                                variant_id: variant?.id || null,
+                                category: srv.category || 'Serviço',
+                                payout_mode: variant?.payout_mode || srv.payout_mode || 'PERCENTUAL',
+                                payout_percent: variant?.payout_percent ?? srv.payout_percent ?? 50,
+                                payout_fixed: variant?.payout_fixed ?? srv.payout_fixed ?? 0
+                              } as any
+                            ]
+                          }));
+                        }}
+                        className="w-full px-3 py-2 bg-slate-800 border border-slate-700 text-xs font-bold text-slate-200 rounded-xl outline-none focus:border-rose-500"
+                      >
+                        <option value="">Selecionar serviço ou variação...</option>
+                        {registeredServices
+                          .filter((s: any) => s.active !== 0)
+                          .map((s: any) => {
+                            const activeVariants = (s.variants || []).filter((v: any) => v.active !== 0);
+                            if (activeVariants.length > 0) {
+                              return (
+                                <optgroup key={s.id} label={`${s.code || ''} ${s.name}`}>
+                                  <option value={`${s.id}`}>
+                                    {s.name} (Padrão — {formatBRL(Number(s.base_price ?? s.price ?? 0))})
+                                  </option>
+                                  {activeVariants.map((v: any) => (
+                                    <option key={`${s.id}:${v.id}`} value={`${s.id}:${v.id}`}>
+                                      ↳ {v.brand ? `${v.brand} ` : ''}{v.model} ({formatBRL(Number(v.sale_price || 0))})
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              );
+                            }
+                            return (
+                              <option key={s.id} value={`${s.id}`}>
+                                {s.code ? `[${s.code}] ` : ''}{s.name} ({formatBRL(Number(s.base_price ?? s.price ?? 0))})
+                              </option>
+                            );
+                          })}
+                      </select>
+                    </div>
+                  )}
                 </div>
               </div>
 
