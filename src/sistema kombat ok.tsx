@@ -1428,7 +1428,45 @@ export default function App() {
         })));
       }
       if (Array.isArray(ordersData)) setPurchaseOrders(ordersData);
-      if (Array.isArray(quotesData)) setQuotes(quotesData);
+      if (Array.isArray(quotesData)) {
+        setQuotes(quotesData.map((q: any) => {
+          let rawItems: any[] = [];
+          if (Array.isArray(q.items)) {
+            rawItems = q.items;
+          } else if (typeof q.items === 'string' && q.items.trim()) {
+            try {
+              const parsed = JSON.parse(q.items);
+              if (Array.isArray(parsed)) rawItems = parsed;
+            } catch {
+              rawItems = [];
+            }
+          }
+          const normalizedItems: QuoteItem[] = rawItems.map((it: any) => {
+            const quantity = Number(it?.quantity ?? 1) || 1;
+            const price = Number(it?.price ?? it?.unit_value ?? 0) || 0;
+            const total = Number(it?.total ?? it?.total_value ?? price * quantity) || 0;
+            return {
+              ...it,
+              description: String(it?.description || ''),
+              quantity,
+              price,
+              total,
+              type: it?.type || 'Peça',
+            };
+          });
+          const calcTotal = normalizedItems.reduce((acc, cur) => acc + cur.total, 0);
+          return {
+            ...q,
+            customer_name: q.customer_name || '',
+            motorcycle_details: q.motorcycle_details || '',
+            observations: q.observations || '',
+            total_value: Number(q.total_value ?? calcTotal) || 0,
+            validity_days: Number(q.validity_days) || 7,
+            status: q.status || 'Pendente',
+            items: normalizedItems,
+          };
+        }));
+      }
       if (Array.isArray(servicesData)) setRegisteredServices(servicesData);
       if (Array.isArray(workshopPurchasesData)) setWorkshopPurchases(workshopPurchasesData);
       if (Array.isArray(creditData)) setCredit(creditData);
@@ -2499,21 +2537,24 @@ export default function App() {
   };
 
   const handleChangeQuoteChargeType = (type: 'vista' | 'credito_30_dias' | 'atacado') => {
-    if (quoteForm.items.length > 0) {
+    const currentItems = quoteForm.items || [];
+    if (currentItems.length > 0) {
       if (window.confirm('Deseja recalcular as peças do orçamento para a modalidade escolhida?')) {
-        const newItems = quoteForm.items.map(item => {
-          if (item.type === 'Peça') {
-            const product = products.find(p => p.description === item.description);
+        const newItems = currentItems.map(item => {
+          const safeQty = Number(item?.quantity ?? 1) || 1;
+          const safePrice = Number(item?.price ?? (item as any)?.unit_value ?? 0) || 0;
+          if (!item?.type || item.type === 'Peça') {
+            const product = products.find(p => p.description === item?.description);
             if (product) {
-              let newPrice = product.sale_price;
-              if (type === 'credito_30_dias' && product.sale_price_credit) newPrice = product.sale_price_credit;
-              if (type === 'atacado' && product.sale_price_wholesale) newPrice = product.sale_price_wholesale;
-              return { ...item, price: newPrice, total: newPrice * item.quantity };
+              let newPrice = Number(product.sale_price) || 0;
+              if (type === 'credito_30_dias' && product.sale_price_credit) newPrice = Number(product.sale_price_credit) || newPrice;
+              if (type === 'atacado' && product.sale_price_wholesale) newPrice = Number(product.sale_price_wholesale) || newPrice;
+              return { ...item, type: item?.type || 'Peça', quantity: safeQty, price: newPrice, total: newPrice * safeQty };
             }
           }
-          return item;
+          return { ...item, quantity: safeQty, price: safePrice, total: Number(item?.total ?? safePrice * safeQty) || 0 };
         });
-        const newTotal = newItems.reduce((acc, curr) => acc + curr.total, 0);
+        const newTotal = newItems.reduce((acc, curr) => acc + (Number(curr.total) || 0), 0);
         setQuoteForm({ ...quoteForm, charge_type: type, items: newItems, total_value: newTotal });
       } else {
         setQuoteForm({ ...quoteForm, charge_type: type });
@@ -3590,11 +3631,40 @@ export default function App() {
     }
   };
 
-  const handleConvertQuoteToSale = (quote: Quote) => {
+  const normalizeQuoteItemSafe = (item: any): QuoteItem => {
+    const quantity = Number(item?.quantity ?? 1) || 1;
+    const price = Number(item?.price ?? item?.unit_value ?? 0) || 0;
+    const total = Number(item?.total ?? item?.total_value ?? price * quantity) || 0;
+    return {
+      ...item,
+      description: String(item?.description || ''),
+      quantity,
+      price,
+      total,
+      type: item?.type || 'Peça',
+    };
+  };
+
+  const getSafeQuoteItems = (rawItems: any): QuoteItem[] => {
+    if (Array.isArray(rawItems)) return rawItems.map(normalizeQuoteItemSafe);
+    if (typeof rawItems === 'string' && rawItems.trim()) {
+      try {
+        const parsed = JSON.parse(rawItems);
+        if (Array.isArray(parsed)) return parsed.map(normalizeQuoteItemSafe);
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  };
+
+  const handleConvertQuoteToSale = (quote: any) => {
+    const safeItems = getSafeQuoteItems(quote?.items);
+    const custId = quote?.customer_id ?? quote?.cliente_id;
     setPdvForm({
-      customer_id: quote.customer_id ? String(quote.customer_id) : '',
+      customer_id: custId ? String(custId) : '',
       mechanic_id: '',
-      items: quote.items.map(item => ({
+      items: safeItems.map(item => ({
         ...item,
         total: item.price * item.quantity
       })),
@@ -3602,54 +3672,68 @@ export default function App() {
       due_date: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
       sale_condition: 'Vista',
       installments: 1,
-      discount: 0
+      discount: Number(quote?.discount) || 0
     });
     setActiveTab('pdv');
   };
 
-  const handleConvertQuoteToOS = (quote: Quote) => {
+  const handleConvertQuoteToOS = (quote: any) => {
+    const safeItems = getSafeQuoteItems(quote?.items);
+    const detailsLower = String(quote?.motorcycle_details || '').toLowerCase();
     // Try to find the motorcycle if details are provided
-    const motorcycle = quote.motorcycle_details 
-      ? motorcycles.find(m => 
-          quote.motorcycle_details?.toLowerCase().includes(m.plate.toLowerCase()) || 
-          quote.motorcycle_details?.toLowerCase().includes(m.model.toLowerCase())
-        ) 
+    const motorcycle = detailsLower
+      ? motorcycles.find(m =>
+          (m.plate && detailsLower.includes(String(m.plate).toLowerCase())) ||
+          (m.model && detailsLower.includes(String(m.model).toLowerCase()))
+        )
       : undefined;
 
+    const custId = quote?.customer_id ?? quote?.cliente_id;
     setOsForm({
-      customer_id: quote.customer_id ? String(quote.customer_id) : '',
+      customer_id: custId ? String(custId) : '',
       motorcycle_id: motorcycle ? String(motorcycle.id) : '',
       motorcycle_plate: motorcycle?.plate || '',
-      items: quote.items.map(item => ({
+      items: safeItems.map(item => ({
         ...item,
         total: item.price * item.quantity
       })),
       selected_fixed_services: [],
-      labor_value: '0',
-      principal_service_desc: '',
+      labor_value: quote?.labor_value ? String(quote.labor_value) : '0',
+      principal_service_desc: quote?.service_description || '',
       internal_services: [],
       mechanic_id: '',
       payment_method: 'Pix',
       status: 'Aberto',
       due_date: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
-      service_description: quote.observations || '',
+      service_description: quote?.observations || quote?.observacoes || '',
       km: '',
     });
     setIsOsModalOpen(true);
   };
 
   const handleEditQuote = (quote: Quote) => {
-    setEditingQuote(quote);
+    const safeItems = getSafeQuoteItems(quote?.items);
+    const computedTotal = safeItems.reduce((acc, it) => acc + it.total, 0);
+    const safeTotal = Number.isFinite(Number(quote?.total_value)) ? Number(quote.total_value) : computedTotal;
+
+    setEditingQuote({
+      ...quote,
+      customer_name: quote?.customer_name || '',
+      motorcycle_details: quote?.motorcycle_details || '',
+      total_value: safeTotal,
+      items: safeItems,
+    });
     setQuoteForm({
-      customer_name: quote.customer_name,
-      customer_id: quote.customer_id,
-      motorcycle_details: quote.motorcycle_details || '',
-      total_value: quote.total_value,
-      observations: quote.observations || '',
-      warranty_terms: quote.warranty_terms || 'Garantia de 90 dias conforme CDC sobre os itens relacionados.',
-      validity_days: quote.validity_days || 7,
-      status: quote.status || 'Pendente',
-      items: quote.items || []
+      customer_name: quote?.customer_name || '',
+      customer_id: quote?.customer_id,
+      motorcycle_details: quote?.motorcycle_details || '',
+      total_value: safeTotal,
+      observations: quote?.observations || '',
+      warranty_terms: quote?.warranty_terms || 'Garantia de 90 dias conforme CDC sobre os itens relacionados.',
+      validity_days: Number(quote?.validity_days) || 7,
+      status: quote?.status || 'Pendente',
+      charge_type: quote?.charge_type || 'vista',
+      items: safeItems
     });
     setIsQuoteModalOpen(true);
   };
@@ -3711,17 +3795,20 @@ export default function App() {
     if (quoteForm.items.length === 0) return alert('Adicione ao menos um item.');
 
     try {
+      const safeItemsToSave = getSafeQuoteItems(quoteForm.items);
+      const safeTotalToSave = safeItemsToSave.reduce((acc, it) => acc + it.total, 0);
       const dataToSave = {
         user_id: user.id,
         customer_name: quoteForm.customer_name,
         customer_id: quoteForm.customer_id,
-        motorcycle_details: quoteForm.motorcycle_details,
-        total_value: quoteForm.total_value,
-        observations: quoteForm.observations,
-        warranty_terms: quoteForm.warranty_terms,
-        validity_days: quoteForm.validity_days,
-        status: quoteForm.status,
-        items: quoteForm.items
+        motorcycle_details: quoteForm.motorcycle_details || '',
+        total_value: Number.isFinite(Number(quoteForm.total_value)) && Number(quoteForm.total_value) > 0 ? Number(quoteForm.total_value) : safeTotalToSave,
+        observations: quoteForm.observations || '',
+        warranty_terms: quoteForm.warranty_terms || 'Garantia de 90 dias conforme CDC sobre os itens relacionados.',
+        validity_days: Number(quoteForm.validity_days) || 7,
+        status: quoteForm.status || 'Pendente',
+        charge_type: quoteForm.charge_type || 'vista',
+        items: safeItemsToSave
       };
 
       if (editingQuote) {
@@ -8480,16 +8567,16 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                 />
                 
                 {/* Lista de seleção rápida de motos do cliente */}
-                {quoteForm.customer_id && motorcycles.filter(m => m.customer_id === parseInt(quoteForm.customer_id)).length > 0 && (
+                {quoteForm.customer_id && motorcycles.filter(m => m.customer_id === Number(quoteForm.customer_id)).length > 0 && (
                   <div className="mt-2 space-y-1 max-h-32 overflow-y-auto pr-1 custom-scrollbar">
                     <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest mb-1">Motos Cadastradas (Clique para selecionar)</p>
                     <div className="grid grid-cols-1 gap-1">
-                      {motorcycles.filter(m => m.customer_id === parseInt(quoteForm.customer_id)).map(m => (
+                      {motorcycles.filter(m => m.customer_id === Number(quoteForm.customer_id)).map(m => (
                         <button
                           key={m.id}
                           type="button"
                           onClick={() => setQuoteForm({ ...quoteForm, motorcycle_details: m.plate ? `${m.model} (${m.plate})` : m.model })}
-                          className={`flex items-center justify-between gap-2 text-left p-2 rounded-lg text-xs font-bold transition-all border ${m.plate && quoteForm.motorcycle_details.includes(m.plate) ? 'bg-rose-50 border-rose-200 text-rose-700' : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'}`}
+                          className={`flex items-center justify-between gap-2 text-left p-2 rounded-lg text-xs font-bold transition-all border ${m.plate && (quoteForm.motorcycle_details || '').includes(m.plate) ? 'bg-rose-50 border-rose-200 text-rose-700' : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'}`}
                         >
                           <span className="truncate">{m.model || 'Moto sem modelo'}</span>
                           {m.plate && <MercosulPlate value={m.plate} size="xs" />}
@@ -8619,27 +8706,38 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-300 bg-white dark:bg-slate-800">
-                    {quoteForm.items.map((item, idx) => (
+                    {(quoteForm.items || []).map((item, idx) => {
+                      const itemPrice = Number(item?.price ?? (item as any)?.unit_value ?? 0) || 0;
+                      const itemQty = Number(item?.quantity ?? 1) || 1;
+                      const itemTotal = Number(item?.total ?? (item as any)?.total_value ?? itemPrice * itemQty) || 0;
+                      const itemType = item?.type || 'Peça';
+                      return (
                       <tr key={idx} className="group hover:bg-slate-50/50">
-                        <td className="px-4 py-3 text-center font-bold text-slate-900 text-sm dark:text-slate-100">{item.quantity}</td>
-                        <td className="px-4 py-3 font-bold text-slate-900 text-sm uppercase dark:text-slate-100">{item.description}</td>
+                        <td className="px-4 py-3 text-center font-bold text-slate-900 text-sm dark:text-slate-100">{itemQty}</td>
+                        <td className="px-4 py-3 font-bold text-slate-900 text-sm uppercase dark:text-slate-100">{item?.description || ''}</td>
                         <td className="px-4 py-3">
-                          <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase tracking-tight ${item.type === 'Peça' ? 'bg-black text-white' : 'bg-rose-100 text-rose-600'}`}>
-                            {item.type}
+                          <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase tracking-tight ${itemType === 'Peça' ? 'bg-black text-white' : 'bg-rose-100 text-rose-600'}`}>
+                            {itemType}
                           </span>
                         </td>
-                        <td className="px-4 py-3 text-right font-bold text-slate-600 text-sm dark:text-slate-400">R$ {item.price.toFixed(2)}</td>
-                        <td className="px-4 py-3 text-right font-black text-slate-900 text-sm dark:text-slate-100">R$ {item.total.toFixed(2)}</td>
+                        <td className="px-4 py-3 text-right font-bold text-slate-600 text-sm dark:text-slate-400">R$ {itemPrice.toFixed(2)}</td>
+                        <td className="px-4 py-3 text-right font-black text-slate-900 text-sm dark:text-slate-100">R$ {itemTotal.toFixed(2)}</td>
                         <td className="px-4 py-3 text-right">
                           <button
                             type="button"
                             onClick={() => {
-                              const newItems = [...quoteForm.items];
+                              const newItems = [...(quoteForm.items || [])];
                               newItems.splice(idx, 1);
+                              const recalculatedTotal = newItems.reduce((acc, cur) => {
+                                const p = Number(cur?.price ?? (cur as any)?.unit_value ?? 0) || 0;
+                                const q = Number(cur?.quantity ?? 1) || 1;
+                                const t = Number(cur?.total ?? (cur as any)?.total_value ?? p * q) || 0;
+                                return acc + t;
+                              }, 0);
                               setQuoteForm({
                                 ...quoteForm,
                                 items: newItems,
-                                total_value: quoteForm.total_value - item.total
+                                total_value: Math.max(0, recalculatedTotal)
                               });
                             }}
                             className="p-1.5 text-slate-300 hover:text-rose-600 hover:bg-rose-50 rounded transition-all opacity-0 group-hover:opacity-100"
@@ -8648,8 +8746,9 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                           </button>
                         </td>
                       </tr>
-                    ))}
-                    {quoteForm.items.length === 0 && (
+                      );
+                    })}
+                    {(quoteForm.items || []).length === 0 && (
                       <tr>
                         <td colSpan={6} className="px-4 py-8 text-center text-slate-300 text-xs italic">Nenhum item adicionado ao orçamento.</td>
                       </tr>
@@ -8658,7 +8757,7 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                   <tfoot className="bg-slate-900 text-white">
                     <tr>
                       <td colSpan={4} className="px-6 py-4 text-right text-xs font-black uppercase tracking-widest text-slate-400">Total do Orçamento:</td>
-                      <td className="px-6 py-4 text-right text-xl font-black text-rose-500">R$ {quoteForm.total_value.toFixed(2)}</td>
+                      <td className="px-6 py-4 text-right text-xl font-black text-rose-500">R$ {(Number(quoteForm.total_value) || 0).toFixed(2)}</td>
                       <td></td>
                     </tr>
                   </tfoot>
@@ -8800,23 +8899,23 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                           <p className="text-[10px] text-slate-500 font-mono dark:text-slate-400">{product.sku}</p>
                         </td>
                         <td className="px-4 py-3 text-right">
-                          <p className="font-black text-slate-900 text-sm dark:text-slate-100">R$ {product.sale_price.toFixed(2)}</p>
+                          <p className="font-black text-slate-900 text-sm dark:text-slate-100">R$ {(Number(product.sale_price) || 0).toFixed(2)}</p>
                         </td>
                         <td className="px-4 py-3 text-center">
-                          <span className={`px-2 py-0.5 rounded text-[10px] font-black uppercase ${product.stock > 0 ? 'bg-emerald-100 text-emerald-600' : 'bg-rose-100 text-rose-600'}`}>
-                            {product.stock} {product.unit}
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-black uppercase ${(product.stock || 0) > 0 ? 'bg-emerald-100 text-emerald-600' : 'bg-rose-100 text-rose-600'}`}>
+                            {product.stock ?? 0} {product.unit || 'UN'}
                           </span>
                         </td>
                         <td className="px-4 py-3 text-right">
                           <button
                             type="button"
                             onClick={() => {
-                              let newPrice = product.sale_price;
-                              if (quoteForm.charge_type === 'credito_30_dias' && product.sale_price_credit) newPrice = product.sale_price_credit;
-                              if (quoteForm.charge_type === 'atacado' && product.sale_price_wholesale) newPrice = product.sale_price_wholesale;
+                              let newPrice = Number(product.sale_price) || 0;
+                              if (quoteForm.charge_type === 'credito_30_dias' && product.sale_price_credit) newPrice = Number(product.sale_price_credit) || newPrice;
+                              if (quoteForm.charge_type === 'atacado' && product.sale_price_wholesale) newPrice = Number(product.sale_price_wholesale) || newPrice;
                               
                               const newItem: QuoteItem = {
-                                description: product.description,
+                                description: product.description || '',
                                 quantity: 1,
                                 price: newPrice,
                                 total: newPrice,
@@ -8824,8 +8923,8 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                               };
                               setQuoteForm(prev => ({
                                 ...prev,
-                                items: [...prev.items, newItem],
-                                total_value: prev.total_value + newPrice
+                                items: [...(prev.items || []), newItem],
+                                total_value: (Number(prev.total_value) || 0) + newPrice
                               }));
                               setIsStockSelectorOpen(false);
                               setStockSearchTerm('');
@@ -11498,7 +11597,7 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                       </tr>
                     </thead>
                     <tbody>
-                      {isPrintingQuote.items.filter(i => i.type === 'Peça').map((item, idx) => (
+                      {getSafeQuoteItems(isPrintingQuote.items).filter(i => !i.type || i.type === 'Peça').map((item, idx) => (
                         <tr key={idx} className="border-b border-slate-200">
                           <td className="py-2.5 font-bold text-slate-800 text-[11px] align-top">{item.quantity}</td>
                           <td className="py-2.5 font-bold text-slate-800 text-[11px] uppercase break-words pr-4">{item.description}</td>
@@ -11506,7 +11605,7 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                           <td className="py-2.5 font-black text-black text-[11px] text-right align-top">{formatBRL(item.total)}</td>
                         </tr>
                       ))}
-                      {isPrintingQuote.items.filter(i => i.type === 'Peça').length === 0 && (
+                      {getSafeQuoteItems(isPrintingQuote.items).filter(i => !i.type || i.type === 'Peça').length === 0 && (
                         <tr>
                           <td colSpan={4} className="py-3 text-center text-slate-400 text-xs italic">
                             Nenhuma peça relacionada.
@@ -11532,7 +11631,7 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                       </tr>
                     </thead>
                     <tbody>
-                      {isPrintingQuote.items.filter(i => i.type === 'Serviço').map((item, idx) => (
+                      {getSafeQuoteItems(isPrintingQuote.items).filter(i => i.type && i.type !== 'Peça').map((item, idx) => (
                         <tr key={idx} className="border-b border-slate-200">
                           <td className="py-2.5 font-bold text-slate-800 text-[11px] align-top">{item.quantity}</td>
                           <td className="py-2.5 font-bold text-slate-800 text-[11px] uppercase break-words pr-4">{item.description}</td>
@@ -11540,7 +11639,7 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                           <td className="py-2.5 font-black text-rose-600 text-[11px] text-right align-top">{formatBRL(item.total)}</td>
                         </tr>
                       ))}
-                      {isPrintingQuote.items.filter(i => i.type === 'Serviço').length === 0 && (
+                      {getSafeQuoteItems(isPrintingQuote.items).filter(i => i.type && i.type !== 'Peça').length === 0 && (
                         <tr>
                           <td colSpan={4} className="py-3 text-center text-slate-400 text-xs italic">
                             Nenhum serviço relacionado.
@@ -11573,13 +11672,13 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                   <div className="text-right w-full sm:w-auto">
                     <p className="text-[10px] font-black uppercase text-slate-500 mb-1">Valor Total das Peças</p>
                     <p className="text-xl font-bold text-slate-900 border-b border-slate-300 pb-1.5">
-                      {formatBRL(isPrintingQuote.items.filter(i => i.type === 'Peça').reduce((acc, i) => acc + i.total, 0))}
+                      {formatBRL(getSafeQuoteItems(isPrintingQuote.items).filter(i => !i.type || i.type === 'Peça').reduce((acc, i) => acc + i.total, 0))}
                     </p>
                   </div>
                   <div className="text-right w-full sm:w-auto">
                     <p className="text-[10px] font-black uppercase text-slate-500 mb-1">Valor Total dos Serviços</p>
                     <p className="text-xl font-bold text-slate-900 border-b border-slate-300 pb-1.5">
-                      {formatBRL(isPrintingQuote.items.filter(i => i.type === 'Serviço').reduce((acc, i) => acc + i.total, 0))}
+                      {formatBRL(getSafeQuoteItems(isPrintingQuote.items).filter(i => i.type && i.type !== 'Peça').reduce((acc, i) => acc + i.total, 0))}
                     </p>
                   </div>
                   <div className="quote-total-card bg-black text-white rounded-2xl p-5 text-right w-full border-2 border-slate-900 avoid-break">

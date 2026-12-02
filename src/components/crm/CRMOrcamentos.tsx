@@ -14,10 +14,12 @@ interface Product {
 }
 
 interface QuoteItem {
-  id?: string;
+  id?: string | number;
   description: string;
   quantity: number;
   price: number;
+  unit_value?: number;
+  total_value?: number;
 }
 
 interface Quote {
@@ -89,7 +91,7 @@ export default function CRMOrcamentos({
     } else if (productSearch.trim()) {
       const term = productSearch.toLowerCase();
       setFilteredProducts(
-        products.filter(p => p.description.toLowerCase().includes(term)).slice(0, 5)
+        (products || []).filter(p => (p?.description || '').toLowerCase().includes(term)).slice(0, 5)
       );
     } else {
       setFilteredProducts([]);
@@ -112,19 +114,32 @@ export default function CRMOrcamentos({
     setIsModalOpen(true);
   };
 
+  const normalizeItem = (item: any): QuoteItem => {
+    const quantity = Number(item?.quantity ?? 1) || 1;
+    const price = Number(item?.price ?? item?.unit_value ?? 0) || 0;
+    return {
+      ...item,
+      description: String(item?.description || ''),
+      quantity,
+      price,
+      unit_value: price,
+      total_value: price * quantity,
+    };
+  };
+
   const handleOpenEditModal = (q: Quote) => {
     setEditingQuote(q);
-    setCustomerName(q.customer_name);
+    setCustomerName(q.customer_name || '');
     setWhatsapp(q.whatsapp || '');
     setMotoDetails(q.motorcycle_details || '');
     setMotoYear(q.motorcycle_year || '');
     setServiceDesc(q.service_description || '');
-    setLaborValue(q.labor_value || 0);
-    setDiscount(q.discount || 0);
+    setLaborValue(Number(q.labor_value) || 0);
+    setDiscount(Number(q.discount) || 0);
     setPaymentMethod(q.payment_method || 'Pix');
     setObservations(q.observacoes || '');
-    setStatus(q.status);
-    setQuoteItems(q.items || []);
+    setStatus(q.status || 'Pendente');
+    setQuoteItems(Array.isArray(q.items) ? q.items.map(normalizeItem) : []);
     setIsModalOpen(true);
   };
 
@@ -159,7 +174,9 @@ export default function CRMOrcamentos({
   };
 
   // Compute Total
-  const partsTotal = quoteItems.reduce((acc, curr) => acc + (curr.price * curr.quantity), 0);
+  const getItemPrice = (item: any) => Number(item?.price ?? item?.unit_value ?? 0) || 0;
+  const getItemQty = (item: any) => Number(item?.quantity ?? 1) || 1;
+  const partsTotal = quoteItems.reduce((acc, curr) => acc + (getItemPrice(curr) * getItemQty(curr)), 0);
   const totalValue = Math.max(0, partsTotal + laborValue - discount);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -178,7 +195,7 @@ export default function CRMOrcamentos({
       payment_method: paymentMethod,
       observacoes: observations,
       status,
-      items: quoteItems
+      items: quoteItems.map(normalizeItem)
     };
 
     if (editingQuote) {
@@ -191,28 +208,32 @@ export default function CRMOrcamentos({
 
   // Generate WhatsApp Formatted message
   const handleShareWhatsApp = (q: Quote) => {
-    const itemsTotal = (q.items || []).reduce((acc, curr) => acc + (curr.price * curr.quantity), 0);
-    const msg = `Olá, ${q.customer_name}! Tudo certo?\nSegue seu orçamento da Kombat Moto Peças:\n\nMoto: ${q.motorcycle_details || 'Não informada'} ${q.motorcycle_year ? `(${q.motorcycle_year})` : ''}\nPeça/Serviço: ${q.service_description || 'Itens relacionados'}\nValor das peças: R$ ${itemsTotal.toFixed(2)}\nMão de obra: R$ ${(q.labor_value || 0).toFixed(2)}\nTotal: R$ ${q.total_value.toFixed(2)}\n\nForma de pagamento: Pix, dinheiro ou cartão.\nCartão em até 3x sem juros. Até 12x com acréscimo.\n\nKombat Moto Peças\nRua Paraná, 342, Centro, Andirá – PR\nWhatsApp: 43 3538-4537`;
+    const itemsTotal = (q.items || []).reduce((acc, curr) => acc + (getItemPrice(curr) * getItemQty(curr)), 0);
+    const msg = `Olá, ${q.customer_name || 'Cliente'}! Tudo certo?\nSegue seu orçamento da Kombat Moto Peças:\n\nMoto: ${q.motorcycle_details || 'Não informada'} ${q.motorcycle_year ? `(${q.motorcycle_year})` : ''}\nPeça/Serviço: ${q.service_description || 'Itens relacionados'}\nValor das peças: R$ ${itemsTotal.toFixed(2)}\nMão de obra: R$ ${(Number(q.labor_value) || 0).toFixed(2)}\nTotal: R$ ${(Number(q.total_value) || 0).toFixed(2)}\n\nForma de pagamento: Pix, dinheiro ou cartão.\nCartão em até 3x sem juros. Até 12x com acréscimo.\n\nKombat Moto Peças\nRua Paraná, 342, Centro, Andirá – PR\nWhatsApp: 43 3538-4537`;
     
-    onSendWhatsApp(q.whatsapp, msg);
+    onSendWhatsApp(q.whatsapp || '', msg);
     // Move status to "Enviado" automatically
     onUpdateQuote(q.id, { status: 'Enviado' });
   };
 
   const handlePrintQuote = (q: Quote) => {
-    const itemsTotal = (q.items || []).reduce((acc, curr) => acc + (curr.price * curr.quantity), 0);
+    const itemsTotal = (q.items || []).reduce((acc, curr) => acc + (getItemPrice(curr) * getItemQty(curr)), 0);
     const printWindow = window.open('', '_blank');
     if (!printWindow) return;
 
-    const itemsRows = (q.items || []).map((item, idx) => `
+    const itemsRows = (q.items || []).map((item, idx) => {
+      const p = getItemPrice(item);
+      const qty = getItemQty(item);
+      return `
       <tr>
         <td style="padding: 8px; border-bottom: 1px solid #ddd;">${idx + 1}</td>
-        <td style="padding: 8px; border-bottom: 1px solid #ddd;">${item.description}</td>
-        <td style="padding: 8px; border-bottom: 1px solid #ddd; text-align: center;">${item.quantity}</td>
-        <td style="padding: 8px; border-bottom: 1px solid #ddd; text-align: right;">${formatBRL(item.price)}</td>
-        <td style="padding: 8px; border-bottom: 1px solid #ddd; text-align: right;">${formatBRL(item.price * item.quantity)}</td>
+        <td style="padding: 8px; border-bottom: 1px solid #ddd;">${item?.description || ''}</td>
+        <td style="padding: 8px; border-bottom: 1px solid #ddd; text-align: center;">${qty}</td>
+        <td style="padding: 8px; border-bottom: 1px solid #ddd; text-align: right;">${formatBRL(p)}</td>
+        <td style="padding: 8px; border-bottom: 1px solid #ddd; text-align: right;">${formatBRL(p * qty)}</td>
       </tr>
-    `).join('');
+    `;
+    }).join('');
 
     const content = `
       <div style="font-family: sans-serif; max-width: 800px; margin: 0 auto; padding: 30px; color: #333;">
@@ -283,11 +304,11 @@ export default function CRMOrcamentos({
     printWindow.document.close();
   };
 
-  const filteredQuotes = orcamentos.filter(o => {
+  const filteredQuotes = (Array.isArray(orcamentos) ? orcamentos : []).filter(o => {
     const term = searchQuery.toLowerCase();
     return (
-      o.customer_name.toLowerCase().includes(term) ||
-      o.whatsapp.includes(term) ||
+      (o.customer_name || '').toLowerCase().includes(term) ||
+      (o.whatsapp || '').includes(term) ||
       (o.motorcycle_details || '').toLowerCase().includes(term)
     );
   });
@@ -319,7 +340,7 @@ export default function CRMOrcamentos({
       {/* Grid List */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
         {filteredQuotes.map(q => {
-          const pTotal = (q.items || []).reduce((acc, curr) => acc + (curr.price * curr.quantity), 0);
+          const pTotal = (q.items || []).reduce((acc, curr) => acc + (getItemPrice(curr) * getItemQty(curr)), 0);
 
           return (
             <div 
@@ -572,7 +593,7 @@ export default function CRMOrcamentos({
                             <span className="font-black text-xs w-6 text-center">{item.quantity}</span>
                             <button type="button" onClick={() => handleUpdateQty(idx, 1)} className="text-slate-400 hover:text-rose-600"><PlusCircle size={16} /></button>
                           </div>
-                          <span className="font-black text-slate-800 dark:text-slate-100 w-16 text-right">{formatBRL(item.price * item.quantity)}</span>
+                          <span className="font-black text-slate-800 dark:text-slate-100 w-16 text-right">{formatBRL(getItemPrice(item) * getItemQty(item))}</span>
                           <button type="button" onClick={() => handleRemoveProductItem(idx)} className="text-slate-400 hover:text-red-600"><Trash2 size={14} /></button>
                         </div>
                       </div>

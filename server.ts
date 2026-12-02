@@ -2311,9 +2311,51 @@ async function startServer() {
   });
 
   // Quotes
+  const normalizeQuoteItems = (rawItems: any): any[] => {
+    let parsed: any[] = [];
+    if (Array.isArray(rawItems)) {
+      parsed = rawItems;
+    } else if (typeof rawItems === 'string' && rawItems.trim()) {
+      try {
+        const json = JSON.parse(rawItems);
+        if (Array.isArray(json)) parsed = json;
+      } catch {
+        parsed = [];
+      }
+    }
+    return parsed.map((it: any) => {
+      const quantity = Number(it?.quantity ?? 1) || 1;
+      const price = Number(it?.price ?? it?.unit_value ?? 0) || 0;
+      const total = Number(it?.total ?? it?.total_value ?? price * quantity) || 0;
+      return {
+        ...it,
+        description: String(it?.description || ''),
+        quantity,
+        price,
+        unit_value: price,
+        total,
+        total_value: total,
+        type: it?.type || 'Peça',
+      };
+    });
+  };
+
   app.get("/api/quotes", authenticateToken, (req, res) => {
     const quotes = db.prepare("SELECT * FROM quotes WHERE user_id = ? ORDER BY created_at DESC LIMIT 100").all(req.user!.id) as any[];
-    res.json(quotes.map(q => ({ ...q, items: JSON.parse(q.items || '[]') })));
+    res.json(quotes.map(q => {
+      const normalizedItems = normalizeQuoteItems(q.items);
+      const calcTotal = normalizedItems.reduce((acc, cur) => acc + cur.total, 0);
+      return {
+        ...q,
+        customer_name: q.customer_name || '',
+        motorcycle_details: q.motorcycle_details || '',
+        observations: q.observations || '',
+        total_value: Number(q.total_value ?? calcTotal) || 0,
+        validity_days: Number(q.validity_days) || 7,
+        status: q.status || 'Pendente',
+        items: normalizedItems,
+      };
+    }));
   });
 
   app.get("/api/quotes-update/:id", authenticateToken, (req, res) => {
@@ -2366,6 +2408,7 @@ async function startServer() {
     const userId = req.user!.id;
 
     try {
+      const normalizedItems = normalizeQuoteItems(items);
       const info = db.prepare(`
         INSERT INTO quotes (user_id, customer_id, customer_name, motorcycle_details, total_value, observations, warranty_terms, validity_days, status, items, charge_type) 
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -2374,18 +2417,18 @@ async function startServer() {
         customer_id, 
         customer_name, 
         motorcycle_details, 
-        total_value, 
+        Number(total_value) || 0, 
         observations, 
         warranty_terms, 
-        validity_days, 
-        status, 
-        JSON.stringify(items),
+        Number(validity_days) || 7, 
+        status || 'Pendente', 
+        JSON.stringify(normalizedItems),
         charge_type || 'vista'
       );
       
       const newQuote = db.prepare("SELECT * FROM quotes WHERE id = ?").get(info.lastInsertRowid) as any;
       if (newQuote) {
-        newQuote.items = JSON.parse(newQuote.items || '[]');
+        newQuote.items = normalizeQuoteItems(newQuote.items);
       }
       res.json(newQuote);
     } catch (err: any) {
@@ -2401,6 +2444,7 @@ async function startServer() {
     const userId = req.user!.id;
     
     try {
+      const normalizedItems = normalizeQuoteItems(items);
       const result = db.prepare(`
         UPDATE quotes 
         SET customer_id = ?, customer_name = ?, motorcycle_details = ?, total_value = ?, observations = ?, warranty_terms = ?, validity_days = ?, status = ?, items = ?, charge_type = ?
@@ -2409,12 +2453,12 @@ async function startServer() {
         customer_id, 
         customer_name, 
         motorcycle_details, 
-        total_value, 
+        Number(total_value) || 0, 
         observations, 
         warranty_terms, 
-        validity_days, 
-        status, 
-        JSON.stringify(items), 
+        Number(validity_days) || 7, 
+        status || 'Pendente', 
+        JSON.stringify(normalizedItems), 
         charge_type || 'vista',
         quoteId, 
         userId
@@ -2427,7 +2471,7 @@ async function startServer() {
       
       const updatedQuote = db.prepare("SELECT * FROM quotes WHERE id = ?").get(quoteId) as any;
       if (updatedQuote) {
-        updatedQuote.items = JSON.parse(updatedQuote.items || '[]');
+        updatedQuote.items = normalizeQuoteItems(updatedQuote.items);
       }
       res.json(updatedQuote);
     } catch (err: any) {
@@ -4674,8 +4718,18 @@ async function startServer() {
     try {
       const quotes = db.prepare("SELECT * FROM orcamentos WHERE user_id = ? ORDER BY created_at DESC").all(req.user!.id) as any[];
       const fullQuotes = quotes.map(q => {
-        const items = db.prepare("SELECT * FROM orcamento_itens WHERE orcamento_id = ?").all(q.id);
-        return { ...q, items };
+        const rawItems = db.prepare("SELECT * FROM orcamento_itens WHERE orcamento_id = ?").all(q.id);
+        const items = normalizeQuoteItems(rawItems);
+        return {
+          ...q,
+          customer_name: q.customer_name || '',
+          whatsapp: q.whatsapp || '',
+          motorcycle_details: q.motorcycle_details || '',
+          labor_value: Number(q.labor_value) || 0,
+          discount: Number(q.discount) || 0,
+          total_value: Number(q.total_value) || 0,
+          items
+        };
       });
       res.json(fullQuotes);
     } catch (e: any) {
@@ -4687,29 +4741,42 @@ async function startServer() {
     const { cliente_id, customer_name, whatsapp, motorcycle_details, motorcycle_year, service_description, labor_value, discount, total_value, payment_method, observacoes, status, items } = req.body;
     const userId = req.user!.id;
     try {
+      const normalizedItems = normalizeQuoteItems(items);
+      const quoteItemsWithLabor = [
+        ...normalizedItems,
+        ...(Number(labor_value) > 0
+          ? [{
+              description: service_description || 'MÃO DE OBRA',
+              quantity: 1,
+              price: Number(labor_value),
+              unit_value: Number(labor_value),
+              total: Number(labor_value),
+              total_value: Number(labor_value),
+              type: 'Serviço'
+            }]
+          : [])
+      ];
       const run = db.transaction(() => {
         // 1. Insert into quotes (old compatibility)
         const quoteInfo = db.prepare(`
           INSERT INTO quotes (user_id, customer_id, customer_name, motorcycle_details, total_value, observations, status, items)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(userId, cliente_id, customer_name, motorcycle_details, total_value, observacoes, status || 'Pendente', JSON.stringify(items || []));
+        `).run(userId, cliente_id, customer_name, motorcycle_details, Number(total_value) || 0, observacoes || service_description || '', status || 'Pendente', JSON.stringify(quoteItemsWithLabor));
         const quoteId = quoteInfo.lastInsertRowid;
 
         // 2. Insert into orcamentos (new CRM table)
         db.prepare(`
           INSERT INTO orcamentos (id, user_id, cliente_id, customer_name, whatsapp, motorcycle_details, motorcycle_year, service_description, labor_value, discount, total_value, payment_method, observacoes, status)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(quoteId, userId, cliente_id, customer_name, whatsapp, motorcycle_details, motorcycle_year, service_description, labor_value || 0, discount || 0, total_value, payment_method, observacoes, status || 'Pendente');
+        `).run(quoteId, userId, cliente_id, customer_name || '', whatsapp || '', motorcycle_details || '', motorcycle_year || '', service_description || '', Number(labor_value) || 0, Number(discount) || 0, Number(total_value) || 0, payment_method || 'Pix', observacoes || '', status || 'Pendente');
 
         // 3. Insert items
         const insertItem = db.prepare(`
           INSERT INTO orcamento_itens (orcamento_id, description, quantity, unit_value, total_value)
           VALUES (?, ?, ?, ?, ?)
         `);
-        if (Array.isArray(items)) {
-          for (const item of items) {
-            insertItem.run(quoteId, item.description, item.quantity, item.price || item.unit_value, (item.price || item.unit_value) * item.quantity);
-          }
+        for (const item of normalizedItems) {
+          insertItem.run(quoteId, item.description, item.quantity, item.price, item.total);
         }
         return quoteId;
       });
@@ -4726,20 +4793,35 @@ async function startServer() {
     const userId = req.user!.id;
     const quoteId = req.params.id;
     try {
+      const normalizedItems = normalizeQuoteItems(items);
+      const quoteItemsWithLabor = [
+        ...normalizedItems,
+        ...(Number(labor_value) > 0
+          ? [{
+              description: service_description || 'MÃO DE OBRA',
+              quantity: 1,
+              price: Number(labor_value),
+              unit_value: Number(labor_value),
+              total: Number(labor_value),
+              total_value: Number(labor_value),
+              type: 'Serviço'
+            }]
+          : [])
+      ];
       const run = db.transaction(() => {
         // 1. Update quotes
         db.prepare(`
           UPDATE quotes 
           SET customer_id = ?, customer_name = ?, motorcycle_details = ?, total_value = ?, observations = ?, status = ?, items = ?
           WHERE id = ? AND user_id = ?
-        `).run(cliente_id, customer_name, motorcycle_details, total_value, observacoes, status, JSON.stringify(items || []), quoteId, userId);
+        `).run(cliente_id, customer_name, motorcycle_details, Number(total_value) || 0, observacoes || service_description || '', status || 'Pendente', JSON.stringify(quoteItemsWithLabor), quoteId, userId);
 
         // 2. Update orcamentos
         db.prepare(`
           UPDATE orcamentos 
           SET cliente_id = ?, customer_name = ?, whatsapp = ?, motorcycle_details = ?, motorcycle_year = ?, service_description = ?, labor_value = ?, discount = ?, total_value = ?, payment_method = ?, observacoes = ?, status = ?, updated_at = CURRENT_TIMESTAMP
           WHERE id = ? AND user_id = ?
-        `).run(cliente_id, customer_name, whatsapp, motorcycle_details, motorcycle_year, service_description, labor_value || 0, discount || 0, total_value, payment_method, observacoes, status, quoteId, userId);
+        `).run(cliente_id, customer_name || '', whatsapp || '', motorcycle_details || '', motorcycle_year || '', service_description || '', Number(labor_value) || 0, Number(discount) || 0, Number(total_value) || 0, payment_method || 'Pix', observacoes || '', status || 'Pendente', quoteId, userId);
 
         // 3. Re-create items
         db.prepare("DELETE FROM orcamento_itens WHERE orcamento_id = ?").run(quoteId);
@@ -4747,10 +4829,8 @@ async function startServer() {
           INSERT INTO orcamento_itens (orcamento_id, description, quantity, unit_value, total_value)
           VALUES (?, ?, ?, ?, ?)
         `);
-        if (Array.isArray(items)) {
-          for (const item of items) {
-            insertItem.run(quoteId, item.description, item.quantity, item.price || item.unit_value, (item.price || item.unit_value) * item.quantity);
-          }
+        for (const item of normalizedItems) {
+          insertItem.run(quoteId, item.description, item.quantity, item.price, item.total);
         }
       });
 
