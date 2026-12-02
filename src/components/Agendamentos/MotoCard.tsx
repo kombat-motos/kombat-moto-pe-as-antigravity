@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { differenceInDays } from 'date-fns';
 import { Clock, Calendar, CheckCircle, Wrench, AlertTriangle, Truck, MapPin, Search, Phone } from 'lucide-react';
+import MercosulPlate from '../common/MercosulPlate';
 
 interface MotoCardProps {
   agendamento: any;
@@ -70,8 +71,13 @@ export const MotoCard: React.FC<MotoCardProps> = ({ agendamento, onClick, onWhat
           </div>
           
           <h3 className="font-black text-slate-800 text-lg">
-            {agendamento.moto_model || 'Moto não informada'} {agendamento.moto_plate ? `- ${agendamento.moto_plate}` : ''}
+            {agendamento.moto_model || 'Moto não informada'}
           </h3>
+          {agendamento.moto_plate && (
+            <div className="my-1.5">
+              <MercosulPlate value={agendamento.moto_plate} size="xs" />
+            </div>
+          )}
           <p className="text-sm font-medium text-slate-500">{agendamento.customer_name}</p>
         </div>
         

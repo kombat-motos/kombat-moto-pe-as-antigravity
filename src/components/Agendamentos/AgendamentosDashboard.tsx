@@ -3,6 +3,7 @@ import { Calendar, Filter, Plus, Search, MapPin, Settings, AlertCircle, Wrench, 
 import { MotoCard } from './MotoCard';
 import { AgendamentoModal } from './AgendamentoModal';
 import { AgendamentoTimeline } from './AgendamentoTimeline';
+import MercosulPlate from '../common/MercosulPlate';
 
 
 export const AgendamentosDashboard = ({ customers, motorcycles, fetchCustomers, fetchMotorcycles }: any) => {
@@ -239,7 +240,13 @@ export const AgendamentosDashboard = ({ customers, motorcycles, fetchCustomers, 
             {/* Header info */}
             <div>
               <h3 className="text-2xl font-black text-slate-800">{selectedAg.moto_model || 'Moto não informada'}</h3>
-              <p className="text-lg font-bold text-slate-500 mb-1">{selectedAg.moto_plate || 'Sem placa'}</p>
+              {selectedAg.moto_plate ? (
+                <div className="my-2.5">
+                  <MercosulPlate value={selectedAg.moto_plate} size="md" />
+                </div>
+              ) : (
+                <p className="text-sm font-bold text-slate-400 mb-1 italic">Sem placa</p>
+              )}
               <p className="text-sm text-slate-600 font-medium flex items-center gap-2">
                 👤 {selectedAg.customer_name}
               </p>

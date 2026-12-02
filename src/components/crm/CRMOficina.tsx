@@ -4,6 +4,7 @@ import {
   Wrench, Search, Plus, Pencil, Trash2, Send, 
   Bike, Calendar, Clock, User, ClipboardList, X, PlusCircle, MinusCircle 
 } from 'lucide-react';
+import MercosulPlate, { extractPlateFromText } from '../common/MercosulPlate';
 import { searchSmartProducts } from '../../utils/smartSearch';
 
 interface Product {
@@ -332,9 +333,12 @@ export default function CRMOficina({
 
                     {/* Body */}
                     <div className="space-y-1 text-[10px] text-slate-500 dark:text-slate-400">
-                      <div className="flex items-center gap-1.5 font-bold">
+                      <div className="flex flex-wrap items-center gap-1.5 font-bold">
                         <Bike size={12} className="text-slate-400" />
-                        <span>{s.motorcycle_details || 'Moto N/A'} {s.motorcycle_plate ? `[${s.motorcycle_plate}]` : ''}</span>
+                        <span>{s.motorcycle_details || 'Moto N/A'}</span>
+                        {(s.motorcycle_plate || extractPlateFromText(s.motorcycle_details)) && (
+                          <MercosulPlate value={s.motorcycle_plate || extractPlateFromText(s.motorcycle_details)} size="xs" />
+                        )}
                       </div>
                       <div className="flex items-center gap-1.5">
                         <ClipboardList size={12} className="text-slate-400" />

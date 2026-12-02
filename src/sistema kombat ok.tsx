@@ -97,6 +97,7 @@ import { EmptyState } from './components/common/EmptyState';
 import { ConfirmModal } from './components/common/ConfirmModal';
 import SmartProductSearch from './components/common/SmartProductSearch';
 import SmartCustomerSearch from './components/common/SmartCustomerSearch';
+import MercosulPlate, { sanitizePlate, extractPlateFromText } from './components/common/MercosulPlate';
 import OSFormModal from './components/OSFormModal';
 import {
   INFINITEPAY_POS_CREDIT_FEES,
@@ -158,6 +159,9 @@ interface Motorcycle {
   model: string;
   current_km: number;
   brand?: string;
+  year?: string;
+  color?: string;
+  chassis?: string;
 }
 
 interface Product {
@@ -1079,7 +1083,7 @@ export default function App() {
   const [isAutofilling, setIsAutofilling] = useState(false);
   const [isLookingUpPlate, setIsLookingUpPlate] = useState(false);
   const [serviceForm, setServiceForm] = useState({ description: '', price: '', category: '' });
-  const [motorcycleForm, setMotorcycleForm] = useState({ customer_id: '', plate: '', model: '', current_km: '' });
+  const [motorcycleForm, setMotorcycleForm] = useState({ customer_id: '', plate: '', model: '', current_km: '', brand: '', year: '', color: '', chassis: '' });
 
   const [leads, setLeads] = useState<Lead[]>([]);
   const [isLeadModalOpen, setIsLeadModalOpen] = useState(false);
@@ -5721,9 +5725,13 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
     try {
       const dataToSave = {
         customer_id: parseInt(motorcycleForm.customer_id),
-        plate: motorcycleForm.plate,
-        model: motorcycleForm.model,
-        current_km: parseInt(motorcycleForm.current_km.toString()) || 0
+        plate: sanitizePlate(motorcycleForm.plate),
+        model: motorcycleForm.model.trim(),
+        current_km: parseInt(motorcycleForm.current_km.toString()) || 0,
+        brand: motorcycleForm.brand.trim(),
+        year: motorcycleForm.year.trim(),
+        color: motorcycleForm.color.trim(),
+        chassis: (motorcycleForm.chassis || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(-5)
       };
 
       if (editingMotorcycle) {
@@ -5736,7 +5744,7 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
 
       setIsMotorcycleModalOpen(false);
       setEditingMotorcycle(null);
-      setMotorcycleForm({ customer_id: '', plate: '', model: '', current_km: '' });
+      setMotorcycleForm({ customer_id: '', plate: '', model: '', current_km: '', brand: '', year: '', color: '', chassis: '' });
       fetchData();
     } catch (error) {
       console.error('Error saving motorcycle:', error);
@@ -5748,9 +5756,13 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
     setEditingMotorcycle(motorcycle);
     setMotorcycleForm({
       customer_id: motorcycle.customer_id.toString(),
-      plate: motorcycle.plate,
-      model: motorcycle.model,
-      current_km: (motorcycle.current_km || '').toString()
+      plate: sanitizePlate(motorcycle.plate),
+      model: motorcycle.model || '',
+      current_km: (motorcycle.current_km || '').toString(),
+      brand: motorcycle.brand || '',
+      year: motorcycle.year || '',
+      color: motorcycle.color || '',
+      chassis: (motorcycle.chassis || '').slice(-5)
     });
     setIsMotorcycleModalOpen(true);
   };
@@ -6559,7 +6571,7 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                   <button
                     onClick={() => {
                       setEditingMotorcycle(null);
-                      setMotorcycleForm({ customer_id: c.id.toString(), plate: '', model: '', current_km: '' });
+                      setMotorcycleForm({ customer_id: c.id.toString(), plate: '', model: '', current_km: '', brand: '', year: '', color: '', chassis: '' });
                       setIsMotorcycleModalOpen(true);
                     }}
                     className="p-2 text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
@@ -6605,10 +6617,16 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                 <p className="text-xs font-bold text-slate-400 uppercase mb-3 text-center">Motos Cadastradas</p>
                 <div className="space-y-2 max-h-40 overflow-y-auto pr-1">
                   {motorcycles.filter(m => m.customer_id === c.id).map(m => (
-                    <div key={m.id} className="flex items-center justify-between p-2 bg-slate-50 rounded-lg text-sm border border-slate-400 dark:bg-slate-900 dark:border-slate-700">
+                    <div key={m.id} className="flex items-center justify-between gap-2 p-2 bg-slate-50 rounded-lg text-sm border border-slate-400 dark:bg-slate-900 dark:border-slate-700">
                       <div className="flex-1 min-w-0">
-                        <p className="font-bold text-slate-800 truncate dark:text-slate-100">{m.model}</p>
-                        <p className="text-[10px] text-slate-400 font-mono font-black tracking-widest uppercase">{m.plate}</p>
+                        <p className="font-bold text-slate-800 truncate dark:text-slate-100">{m.model || 'Moto sem modelo'}</p>
+                        {m.plate ? (
+                          <div className="mt-1">
+                            <MercosulPlate value={m.plate} size="xs" />
+                          </div>
+                        ) : (
+                          <p className="text-[10px] text-slate-400 italic">Sem placa</p>
+                        )}
                       </div>
                       <div className="flex gap-1">
                         <button
@@ -6727,7 +6745,7 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                         <button
                           onClick={() => {
                             setEditingMotorcycle(null);
-                            setMotorcycleForm({ customer_id: c.id.toString(), plate: '', model: '', current_km: '' });
+                            setMotorcycleForm({ customer_id: c.id.toString(), plate: '', model: '', current_km: '', brand: '', year: '', color: '', chassis: '' });
                             setIsMotorcycleModalOpen(true);
                           }}
                           className="p-2 text-rose-500 hover:bg-rose-50 rounded-xl transition-all"
@@ -8463,10 +8481,11 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                         <button
                           key={m.id}
                           type="button"
-                          onClick={() => setQuoteForm({ ...quoteForm, motorcycle_details: `${m.model} (${m.plate})` })}
-                          className={`text-left p-2 rounded-lg text-xs font-bold transition-all border ${quoteForm.motorcycle_details.includes(m.plate) ? 'bg-rose-50 border-rose-200 text-rose-700' : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'}`}
+                          onClick={() => setQuoteForm({ ...quoteForm, motorcycle_details: m.plate ? `${m.model} (${m.plate})` : m.model })}
+                          className={`flex items-center justify-between gap-2 text-left p-2 rounded-lg text-xs font-bold transition-all border ${m.plate && quoteForm.motorcycle_details.includes(m.plate) ? 'bg-rose-50 border-rose-200 text-rose-700' : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'}`}
                         >
-                          {m.model} <span className="opacity-60 ml-1">({m.plate})</span>
+                          <span className="truncate">{m.model || 'Moto sem modelo'}</span>
+                          {m.plate && <MercosulPlate value={m.plate} size="xs" />}
                         </button>
                       ))}
                     </div>
@@ -8875,52 +8894,122 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
         <Modal
           isOpen={isMotorcycleModalOpen}
           zIndex="z-[250]"
-          onClose={() => setIsMotorcycleModalOpen(false)}
-          title="Cadastrar Moto para Cliente"
+          onClose={() => {
+            setIsMotorcycleModalOpen(false);
+            setEditingMotorcycle(null);
+          }}
+          title={editingMotorcycle ? "Editar Moto do Cliente" : "Cadastrar Moto para Cliente"}
+          maxWidth="max-w-xl"
         >
-          <form onSubmit={handleAddMotorcycle} className="space-y-4">
-            <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1 dark:text-slate-100">Modelo da Moto</label>
-              <input
-                type="text" required placeholder="Ex: Honda CG 160"
-                className="w-full px-4 py-2 bg-slate-50 border border-slate-400 rounded-xl focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 outline-none transition-all dark:bg-slate-900 dark:border-slate-700"
-                value={motorcycleForm.model}
-                onChange={e => setMotorcycleForm({ ...motorcycleForm, model: e.target.value })}
-              />
-            </div>
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1 dark:text-slate-100">Placa</label>
-                <div className="flex items-center">
-                  <input
-                    type="text" required placeholder="ABC-1234"
-                    className="w-full px-4 py-2 bg-slate-50 border border-slate-400 border-r-0 rounded-l-xl focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 outline-none transition-all dark:bg-slate-900 dark:border-slate-700 uppercase h-[42px]"
-                    value={motorcycleForm.plate}
-                    onChange={e => setMotorcycleForm({ ...motorcycleForm, plate: e.target.value })}
-                  />
-                  <button
-                    type="button"
-                    onClick={handleLookupPlateWithAI}
-                    disabled={isLookingUpPlate}
-                    className="bg-rose-600 hover:bg-rose-700 text-white px-3 py-2 rounded-r-xl flex items-center gap-1 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap h-[42px] disabled:opacity-50"
-                  >
-                    <Sparkles size={12} className={isLookingUpPlate ? "animate-spin" : ""} />
-                    {isLookingUpPlate ? "Buscando..." : "Buscar IA"}
-                  </button>
-                </div>
+          <form onSubmit={handleAddMotorcycle} className="space-y-5">
+            {/* Seção: Dados de identificação da motocicleta */}
+            <div className="p-4 rounded-2xl bg-zinc-950/90 border border-zinc-800 space-y-4">
+              <div className="flex items-center justify-between border-b border-zinc-800 pb-2.5">
+                <span className="text-xs font-black uppercase tracking-wider text-red-500">
+                  Dados de identificação da motocicleta
+                </span>
+                <span className="text-[10px] font-semibold text-zinc-400">
+                  Todos os campos são opcionais
+                </span>
               </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1 dark:text-slate-100">KM Atual</label>
-                <input
-                  type="number" required
-                  className="w-full px-4 py-2 bg-slate-50 border border-slate-400 rounded-xl focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 outline-none transition-all dark:bg-slate-900 dark:border-slate-700"
-                  value={motorcycleForm.current_km}
-                  onChange={e => setMotorcycleForm({ ...motorcycleForm, current_km: e.target.value })}
+
+              {/* Placa Mercosul Interativa em destaque */}
+              <div className="flex flex-col items-center py-1">
+                <MercosulPlate
+                  editable
+                  showActions
+                  size="lg"
+                  value={motorcycleForm.plate}
+                  onChange={cleanPlate => setMotorcycleForm(prev => ({ ...prev, plate: cleanPlate }))}
                 />
               </div>
+
+              {/* Campos complementares (sem RENAVAM, motor, município/UF ou chassi completo) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-bold text-zinc-300 mb-1">Modelo da Moto</label>
+                  <input
+                    type="text"
+                    placeholder="Ex: Honda CG 160 Titan"
+                    className="w-full px-3.5 py-2.5 bg-zinc-900 border border-zinc-700 rounded-xl text-sm text-white focus:ring-2 focus:ring-red-500/30 focus:border-red-500 outline-none transition-all placeholder:text-zinc-500"
+                    value={motorcycleForm.model}
+                    onChange={e => setMotorcycleForm(prev => ({ ...prev, model: e.target.value }))}
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-zinc-300 mb-1">Marca</label>
+                  <input
+                    type="text"
+                    placeholder="Ex: Honda, Yamaha"
+                    className="w-full px-3.5 py-2.5 bg-zinc-900 border border-zinc-700 rounded-xl text-sm text-white focus:ring-2 focus:ring-red-500/30 focus:border-red-500 outline-none transition-all placeholder:text-zinc-500"
+                    value={motorcycleForm.brand}
+                    onChange={e => setMotorcycleForm(prev => ({ ...prev, brand: e.target.value }))}
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-xs font-bold text-zinc-300 mb-1">Ano</label>
+                    <input
+                      type="text"
+                      maxLength={9}
+                      placeholder="Ex: 2024"
+                      className="w-full px-3 py-2.5 bg-zinc-900 border border-zinc-700 rounded-xl text-sm text-white focus:ring-2 focus:ring-red-500/30 focus:border-red-500 outline-none transition-all placeholder:text-zinc-500"
+                      value={motorcycleForm.year}
+                      onChange={e => setMotorcycleForm(prev => ({ ...prev, year: e.target.value }))}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-zinc-300 mb-1">Cor</label>
+                    <input
+                      type="text"
+                      placeholder="Ex: Vermelha"
+                      className="w-full px-3 py-2.5 bg-zinc-900 border border-zinc-700 rounded-xl text-sm text-white focus:ring-2 focus:ring-red-500/30 focus:border-red-500 outline-none transition-all placeholder:text-zinc-500"
+                      value={motorcycleForm.color}
+                      onChange={e => setMotorcycleForm(prev => ({ ...prev, color: e.target.value }))}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-zinc-300 mb-1">KM Atual</label>
+                  <input
+                    type="number"
+                    min="0"
+                    placeholder="Ex: 15000"
+                    className="w-full px-3.5 py-2.5 bg-zinc-900 border border-zinc-700 rounded-xl text-sm text-white focus:ring-2 focus:ring-red-500/30 focus:border-red-500 outline-none transition-all placeholder:text-zinc-500"
+                    value={motorcycleForm.current_km}
+                    onChange={e => setMotorcycleForm(prev => ({ ...prev, current_km: e.target.value }))}
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-zinc-300 mb-1">
+                    Chassi <span className="text-[10px] font-normal text-zinc-400">(somente 5 últimos dígitos)</span>
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={5}
+                    placeholder="Ex: 54321"
+                    className="w-full px-3.5 py-2.5 bg-zinc-900 border border-zinc-700 rounded-xl text-sm font-mono uppercase tracking-widest text-white focus:ring-2 focus:ring-red-500/30 focus:border-red-500 outline-none transition-all placeholder:text-zinc-500"
+                    value={motorcycleForm.chassis}
+                    onChange={e =>
+                      setMotorcycleForm(prev => ({
+                        ...prev,
+                        chassis: e.target.value.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 5)
+                      }))
+                    }
+                  />
+                </div>
+              </div>
             </div>
-            <button type="submit" className="w-full py-3 bg-rose-600 text-white rounded-xl font-bold hover:bg-rose-700 transition-all shadow-lg shadow-rose-100">
-              Salvar Moto
+
+            <button
+              type="submit"
+              className="w-full py-3 bg-red-600 hover:bg-red-700 text-white rounded-xl font-black uppercase tracking-wider text-sm transition-all shadow-lg shadow-red-950/50 cursor-pointer"
+            >
+              {editingMotorcycle ? "Salvar Alterações da Moto" : "Salvar Moto"}
             </button>
           </form>
         </Modal>

@@ -1,5 +1,6 @@
 import React from 'react';
 import { Search, PlusCircle, Bike, Edit, Printer, MessageCircle, Trash2 } from 'lucide-react';
+import MercosulPlate, { extractPlateFromText } from './common/MercosulPlate';
 
 interface SaleItem {
   product_id?: number;
@@ -188,9 +189,14 @@ const OSTab: React.FC<OSTabProps> = ({
                     )}
                   </div>
                   <h4 className="text-lg font-bold text-slate-900 dark:text-slate-100">{os.customer_name}</h4>
-                  <p className="text-sm text-slate-500 flex items-center gap-1 dark:text-slate-400">
-                    <Bike size={14} /> {os.moto_details}
-                  </p>
+                  <div className="text-sm text-slate-500 flex flex-wrap items-center gap-2 mt-1 dark:text-slate-400">
+                    <span className="inline-flex items-center gap-1">
+                      <Bike size={14} /> {os.moto_details}
+                    </span>
+                    {extractPlateFromText(os.moto_details) && (
+                      <MercosulPlate value={extractPlateFromText(os.moto_details)} size="xs" />
+                    )}
+                  </div>
                   <div className="flex gap-4 mt-3">
                     <div className="text-xs">
                       <p className="text-slate-400 uppercase font-bold text-[9px]">Mecânico</p>

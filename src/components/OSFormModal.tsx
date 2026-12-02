@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
+import MercosulPlate from './common/MercosulPlate';
 import {
   Users,
   Bike,
@@ -520,33 +521,40 @@ export const OSFormModal: React.FC<OSFormModalProps> = ({
                 <Bike size={13} className="text-rose-500" /> Moto
               </label>
               {customerMotos.length > 0 && osForm.motorcycle_id !== 'manual' ? (
-                <select
-                  value={osForm.motorcycle_id}
-                  onChange={e => {
-                    const val = e.target.value;
-                    if (val === 'manual') {
-                      setOsForm(prev => ({ ...prev, motorcycle_id: 'manual', motorcycle_plate: '' }));
-                    } else {
-                      const moto = customerMotos.find(m => String(m.id) === val);
-                      if (moto) {
-                        setOsForm(prev => ({
-                          ...prev,
-                          motorcycle_id: val,
-                          motorcycle_plate: moto.plate,
-                          km: moto.current_km ? String(moto.current_km) : '',
-                        }));
+                <>
+                  <select
+                    value={osForm.motorcycle_id}
+                    onChange={e => {
+                      const val = e.target.value;
+                      if (val === 'manual') {
+                        setOsForm(prev => ({ ...prev, motorcycle_id: 'manual', motorcycle_plate: '' }));
+                      } else {
+                        const moto = customerMotos.find(m => String(m.id) === val);
+                        if (moto) {
+                          setOsForm(prev => ({
+                            ...prev,
+                            motorcycle_id: val,
+                            motorcycle_plate: moto.plate,
+                            km: moto.current_km ? String(moto.current_km) : '',
+                          }));
+                        }
                       }
-                    }
-                  }}
-                  className="w-full px-3 py-2 bg-slate-800 border border-slate-700 rounded-xl text-xs font-bold text-slate-200 outline-none focus:border-rose-500 h-[38px]"
-                >
-                  {customerMotos.map(m => (
-                    <option key={m.id} value={String(m.id)}>
-                      {m.model || m.brand} ({m.plate})
-                    </option>
-                  ))}
-                  <option value="manual">+ Placa Manual</option>
-                </select>
+                    }}
+                    className="w-full px-3 py-2 bg-slate-800 border border-slate-700 rounded-xl text-xs font-bold text-slate-200 outline-none focus:border-rose-500 h-[38px]"
+                  >
+                    {customerMotos.map(m => (
+                      <option key={m.id} value={String(m.id)}>
+                        {m.model || m.brand} {m.plate ? `(${m.plate})` : ''}
+                      </option>
+                    ))}
+                    <option value="manual">+ Placa Manual</option>
+                  </select>
+                  {osForm.motorcycle_plate && (
+                    <div className="mt-1.5">
+                      <MercosulPlate value={osForm.motorcycle_plate} size="xs" />
+                    </div>
+                  )}
+                </>
               ) : (
                 <div className="relative">
                   <input

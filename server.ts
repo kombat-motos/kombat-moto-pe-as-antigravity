@@ -2582,13 +2582,38 @@ async function startServer() {
     res.json(motorcycles);
   });
   app.post("/api/motorcycles", authenticateToken, (req, res) => {
-    const { customer_id, plate, model, current_km } = req.body;
-    const info = db.prepare("INSERT INTO motorcycles (user_id, customer_id, plate, model, current_km) VALUES (?, ?, ?, ?, ?)").run(req.user!.id, customer_id, plate, model, current_km);
+    const { customer_id, plate, model, current_km, brand, year, color, chassis } = req.body;
+    const cleanPlate = (plate || '').toString().replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 7);
+    const cleanChassis = (chassis || '').toString().replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(-5);
+    const info = db.prepare("INSERT INTO motorcycles (user_id, customer_id, plate, model, current_km, brand, year, color, chassis) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+      req.user!.id,
+      customer_id,
+      cleanPlate,
+      (model || '').toString().trim(),
+      Number(current_km) || 0,
+      brand ? String(brand).trim() : null,
+      year ? String(year).trim() : null,
+      color ? String(color).trim() : null,
+      cleanChassis || null
+    );
     res.json({ id: parseInt(info.lastInsertRowid.toString()) });
   });
   app.put("/api/motorcycles/:id", authenticateToken, (req, res) => {
-    const { customer_id, plate, model, current_km } = req.body;
-    db.prepare("UPDATE motorcycles SET customer_id = ?, plate = ?, model = ?, current_km = ? WHERE id = ? AND user_id = ?").run(customer_id, plate, model, current_km, req.params.id, req.user!.id);
+    const { customer_id, plate, model, current_km, brand, year, color, chassis } = req.body;
+    const cleanPlate = (plate || '').toString().replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 7);
+    const cleanChassis = (chassis || '').toString().replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(-5);
+    db.prepare("UPDATE motorcycles SET customer_id = ?, plate = ?, model = ?, current_km = ?, brand = ?, year = ?, color = ?, chassis = ? WHERE id = ? AND user_id = ?").run(
+      customer_id,
+      cleanPlate,
+      (model || '').toString().trim(),
+      Number(current_km) || 0,
+      brand ? String(brand).trim() : null,
+      year ? String(year).trim() : null,
+      color ? String(color).trim() : null,
+      cleanChassis || null,
+      req.params.id,
+      req.user!.id
+    );
     res.json({ success: true });
   });
   app.delete("/api/motorcycles/:id", authenticateToken, (req, res) => {

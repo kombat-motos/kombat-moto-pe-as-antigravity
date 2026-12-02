@@ -5,6 +5,7 @@ import {
   ArrowRight, MessageSquare, Plus, AlertCircle, CheckCircle, FileUp,
   ShoppingCart, TrendingUp, Printer, Check
 } from 'lucide-react';
+import MercosulPlate, { sanitizePlate } from '../common/MercosulPlate';
 
 interface Moto {
   id: number;
@@ -196,18 +197,14 @@ export default function Cliente360Modal({
   // Handle adding a new motorcycle
   const handleAddMotorcycle = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newMotoPlate.trim() || !newMotoModel.trim()) {
-      alert("Por favor, preencha placa e modelo.");
-      return;
-    }
     setAddingMoto(true);
     fetch('/api/motorcycles', {
       method: 'POST',
       headers: getHeaders(),
       body: JSON.stringify({
         customer_id: clienteId,
-        plate: newMotoPlate,
-        model: newMotoModel,
+        plate: sanitizePlate(newMotoPlate),
+        model: newMotoModel.trim(),
         current_km: parseInt(newMotoKm) || 0
       })
     })
@@ -662,53 +659,58 @@ export default function Cliente360Modal({
 
                 {/* Add Moto Form */}
                 {showAddMoto && (
-                  <form onSubmit={handleAddMotorcycle} className="p-4 bg-zinc-950 border border-zinc-800 rounded-lg grid grid-cols-1 sm:grid-cols-4 gap-4 items-end animate-fadeIn">
-                    <div>
-                      <label className="text-xs text-zinc-400 block mb-1">Modelo</label>
-                      <input 
-                        type="text" 
-                        placeholder="Ex: Honda CG Titan 160"
-                        value={newMotoModel} 
-                        onChange={(e) => setNewMotoModel(e.target.value)}
-                        className="w-full bg-zinc-900 border border-zinc-800 rounded px-3 py-1.5 text-sm text-white focus:outline-none focus:border-red-600"
-                        required
+                  <form onSubmit={handleAddMotorcycle} className="p-4 bg-zinc-950 border border-zinc-800 rounded-xl space-y-4 animate-fadeIn">
+                    <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
+                      <span className="text-[11px] font-black uppercase tracking-wider text-red-500">
+                        Dados de identificação da motocicleta
+                      </span>
+                      <span className="text-[10px] text-zinc-500">Todos os campos são opcionais</span>
+                    </div>
+                    <div className="flex justify-center">
+                      <MercosulPlate
+                        editable
+                        showActions
+                        size="lg"
+                        value={newMotoPlate}
+                        onChange={(cleanPlate) => setNewMotoPlate(cleanPlate)}
                       />
                     </div>
-                    <div>
-                      <label className="text-xs text-zinc-400 block mb-1">Placa</label>
-                      <input 
-                        type="text" 
-                        placeholder="Ex: ABC-1234"
-                        value={newMotoPlate} 
-                        onChange={(e) => setNewMotoPlate(e.target.value)}
-                        className="w-full bg-zinc-900 border border-zinc-800 rounded px-3 py-1.5 text-sm text-white focus:outline-none focus:border-red-600"
-                        required
-                      />
-                    </div>
-                    <div>
-                      <label className="text-xs text-zinc-400 block mb-1">KM Atual</label>
-                      <input 
-                        type="number" 
-                        value={newMotoKm} 
-                        onChange={(e) => setNewMotoKm(e.target.value)}
-                        className="w-full bg-zinc-900 border border-zinc-800 rounded px-3 py-1.5 text-sm text-white focus:outline-none focus:border-red-600"
-                      />
-                    </div>
-                    <div className="flex space-x-2">
-                      <button 
-                        type="submit" 
-                        disabled={addingMoto}
-                        className="flex-1 bg-green-700 hover:bg-green-600 text-white font-semibold rounded py-1.5 text-xs transition"
-                      >
-                        {addingMoto ? 'Salvando...' : 'Cadastrar'}
-                      </button>
-                      <button 
-                        type="button" 
-                        onClick={() => setShowAddMoto(false)}
-                        className="bg-zinc-800 hover:bg-zinc-700 text-zinc-300 px-3 py-1.5 rounded text-xs"
-                      >
-                        Cancelar
-                      </button>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                      <div>
+                        <label className="text-xs text-zinc-400 block mb-1">Modelo</label>
+                        <input 
+                          type="text" 
+                          placeholder="Ex: Honda CG Titan 160"
+                          value={newMotoModel} 
+                          onChange={(e) => setNewMotoModel(e.target.value)}
+                          className="w-full bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-red-600"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-xs text-zinc-400 block mb-1">KM Atual</label>
+                        <input 
+                          type="number" 
+                          value={newMotoKm} 
+                          onChange={(e) => setNewMotoKm(e.target.value)}
+                          className="w-full bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-red-600"
+                        />
+                      </div>
+                      <div className="flex space-x-2">
+                        <button 
+                          type="submit" 
+                          disabled={addingMoto}
+                          className="flex-1 bg-red-600 hover:bg-red-700 text-white font-bold rounded-lg py-2 text-xs transition cursor-pointer"
+                        >
+                          {addingMoto ? 'Salvando...' : 'Salvar Moto'}
+                        </button>
+                        <button 
+                          type="button" 
+                          onClick={() => setShowAddMoto(false)}
+                          className="bg-zinc-800 hover:bg-zinc-700 text-zinc-300 px-3 py-2 rounded-lg text-xs cursor-pointer"
+                        >
+                          Cancelar
+                        </button>
+                      </div>
                     </div>
                   </form>
                 )}
@@ -721,9 +723,9 @@ export default function Cliente360Modal({
                     {motos.map((moto: Moto) => (
                       <div key={moto.id} className="p-4 bg-zinc-950 border border-zinc-800 rounded-lg flex flex-col justify-between hover:border-zinc-700 transition">
                         <div>
-                          <div className="flex justify-between items-start">
-                            <span className="font-bold text-white block text-sm">{moto.model}</span>
-                            <span className="px-2 py-0.5 bg-red-600/10 border border-red-500/20 text-red-500 rounded text-xs font-mono">{moto.plate}</span>
+                          <div className="flex justify-between items-start gap-2">
+                            <span className="font-bold text-white block text-sm">{moto.model || 'Moto sem modelo'}</span>
+                            {moto.plate && <MercosulPlate value={moto.plate} size="xs" />}
                           </div>
                           <div className="text-xs text-zinc-400 mt-2 space-y-1">
                             <div>KM Atual: <span className="text-zinc-200 font-medium">{moto.current_km?.toLocaleString('pt-BR') || 0} km</span></div>

@@ -4,6 +4,7 @@ import {
   Wrench, Trash2, Edit2, X, PlusCircle, MinusCircle 
 } from 'lucide-react';
 import { searchSmartProducts } from '../../utils/smartSearch';
+import MercosulPlate, { extractPlateFromText } from '../common/MercosulPlate';
 
 interface Product {
   id: number;
@@ -348,8 +349,11 @@ export default function CRMOrcamentos({
               <div className="space-y-2 text-xs">
                 <div className="flex justify-between">
                   <span className="text-slate-400">Moto:</span>
-                  <span className="font-bold text-slate-700 dark:text-slate-300">
-                    {q.motorcycle_details || 'Não cadastrada'} {q.motorcycle_year ? `(${q.motorcycle_year})` : ''}
+                  <span className="font-bold text-slate-700 dark:text-slate-300 inline-flex flex-wrap items-center gap-2">
+                    <span>{q.motorcycle_details || 'Não cadastrada'} {q.motorcycle_year ? `(${q.motorcycle_year})` : ''}</span>
+                    {extractPlateFromText(q.motorcycle_details) && (
+                      <MercosulPlate value={extractPlateFromText(q.motorcycle_details)} size="xs" />
+                    )}
                   </span>
                 </div>
                 <div className="flex justify-between">

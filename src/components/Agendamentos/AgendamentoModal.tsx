@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { X, Calendar, Clock, MapPin, Wrench, Search, AlertCircle, Save } from 'lucide-react';
+import MercosulPlate, { sanitizePlate } from '../common/MercosulPlate';
 
 
 export const AgendamentoModal = ({ agendamento, onClose, onSave, customers, fetchCustomers, motorcycles, fetchMotorcycles }: any) => {
@@ -47,25 +48,29 @@ export const AgendamentoModal = ({ agendamento, onClose, onSave, customers, fetc
   const clientMotos = motorcycles.filter((m: any) => m.customer_id === Number(formData.cliente_id));
 
   const handleCreateMoto = async () => {
-    if (!newMoto.plate || !newMoto.model) {
-      alert('Placa e Modelo são obrigatórios');
-      return;
-    }
-    
     try {
       const token = localStorage.getItem('token');
-      const res = await fetch('/api/crm/motorcycles', {
+      const res = await fetch('/api/motorcycles', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`
         },
-        body: JSON.stringify({ ...newMoto, customer_id: formData.cliente_id })
+        body: JSON.stringify({
+          ...newMoto,
+          plate: sanitizePlate(newMoto.plate),
+          chassis: (newMoto.chassis || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(-5),
+          customer_id: Number(formData.cliente_id)
+        })
       });
       
       if (res.ok) {
+        const created = await res.json();
         alert("Moto adicionada!");
         await fetchMotorcycles();
+        if (created?.id) {
+          setFormData(prev => ({ ...prev, motorcycle_id: String(created.id) }));
+        }
         setShowNewMoto(false);
       } else {
         alert("Erro ao adicionar moto");
@@ -169,14 +174,37 @@ export const AgendamentoModal = ({ agendamento, onClose, onSave, customers, fetc
               </select>
 
               {showNewMoto && (
-                <div className="bg-white p-4 rounded-xl border border-slate-200 grid grid-cols-2 md:grid-cols-3 gap-4">
-                  <input type="text" placeholder="Placa *" className="p-2 border rounded-lg" value={newMoto.plate} onChange={e => setNewMoto({...newMoto, plate: e.target.value})} />
-                  <input type="text" placeholder="Modelo *" className="p-2 border rounded-lg" value={newMoto.model} onChange={e => setNewMoto({...newMoto, model: e.target.value})} />
-                  <input type="text" placeholder="Marca" className="p-2 border rounded-lg" value={newMoto.brand} onChange={e => setNewMoto({...newMoto, brand: e.target.value})} />
-                  <input type="text" placeholder="Ano" className="p-2 border rounded-lg" value={newMoto.year} onChange={e => setNewMoto({...newMoto, year: e.target.value})} />
-                  <input type="text" placeholder="Cor" className="p-2 border rounded-lg" value={newMoto.color} onChange={e => setNewMoto({...newMoto, color: e.target.value})} />
-                  <input type="text" placeholder="Chassi" className="p-2 border rounded-lg" value={newMoto.chassis} onChange={e => setNewMoto({...newMoto, chassis: e.target.value})} />
-                  <button type="button" onClick={handleCreateMoto} className="col-span-full bg-slate-800 text-white font-bold py-2 rounded-lg hover:bg-slate-700">
+                <div className="bg-zinc-950 p-4 rounded-xl border border-zinc-800 space-y-4">
+                  <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
+                    <span className="text-[11px] font-black uppercase tracking-wider text-red-500">
+                      Dados de identificação da motocicleta
+                    </span>
+                    <span className="text-[10px] text-zinc-400">Todos os campos são opcionais</span>
+                  </div>
+                  <div className="flex justify-center">
+                    <MercosulPlate
+                      editable
+                      showActions
+                      size="lg"
+                      value={newMoto.plate}
+                      onChange={cleanPlate => setNewMoto({ ...newMoto, plate: cleanPlate })}
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+                    <input type="text" placeholder="Modelo" className="p-2.5 bg-zinc-900 border border-zinc-700 text-white rounded-lg text-sm placeholder:text-zinc-500 outline-none focus:border-red-500" value={newMoto.model} onChange={e => setNewMoto({...newMoto, model: e.target.value})} />
+                    <input type="text" placeholder="Marca" className="p-2.5 bg-zinc-900 border border-zinc-700 text-white rounded-lg text-sm placeholder:text-zinc-500 outline-none focus:border-red-500" value={newMoto.brand} onChange={e => setNewMoto({...newMoto, brand: e.target.value})} />
+                    <input type="text" placeholder="Ano" maxLength={9} className="p-2.5 bg-zinc-900 border border-zinc-700 text-white rounded-lg text-sm placeholder:text-zinc-500 outline-none focus:border-red-500" value={newMoto.year} onChange={e => setNewMoto({...newMoto, year: e.target.value})} />
+                    <input type="text" placeholder="Cor" className="p-2.5 bg-zinc-900 border border-zinc-700 text-white rounded-lg text-sm placeholder:text-zinc-500 outline-none focus:border-red-500" value={newMoto.color} onChange={e => setNewMoto({...newMoto, color: e.target.value})} />
+                    <input
+                      type="text"
+                      maxLength={5}
+                      placeholder="Chassi (5 últimos dígitos)"
+                      className="p-2.5 bg-zinc-900 border border-zinc-700 text-white rounded-lg text-sm font-mono uppercase placeholder:text-zinc-500 outline-none focus:border-red-500 md:col-span-2"
+                      value={newMoto.chassis}
+                      onChange={e => setNewMoto({...newMoto, chassis: e.target.value.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 5)})}
+                    />
+                  </div>
+                  <button type="button" onClick={handleCreateMoto} className="w-full bg-red-600 hover:bg-red-700 text-white font-black uppercase tracking-wider text-xs py-2.5 rounded-lg transition-all cursor-pointer">
                     Salvar Nova Moto
                   </button>
                 </div>
