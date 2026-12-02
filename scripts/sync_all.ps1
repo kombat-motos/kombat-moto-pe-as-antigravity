@@ -120,7 +120,7 @@ if ($Mode -eq "push" -or $Mode -eq "both") {
         $cleanLocal = $localPath.ToString().TrimEnd('\')
         $cleanGdrive = $gdrivePath.ToString().TrimEnd('\')
 
-        $robocopyCmd = "robocopy `"$cleanLocal`" `"$cleanGdrive`" /MIR /XD node_modules dist .cache .system_generated .gemini /XF *.db-shm *.db-wal index.lock tmp_*.db* /R:2 /W:2 /NP /NFL /NDL"
+        $robocopyCmd = "robocopy `"$cleanLocal`" `"$cleanGdrive`" /MIR /XD .git node_modules dist backups .cache .system_generated .gemini /XF *.db-shm *.db-wal index.lock tmp_*.db* Deploy_HostGator.zip /R:1 /W:1 /MT:8 /NP /NFL /NDL"
         $exitCode = (Start-Process -FilePath "cmd.exe" -ArgumentList "/c $robocopyCmd" -NoNewWindow -Wait -PassThru).ExitCode
 
         if ($exitCode -le 7) {
