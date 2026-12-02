@@ -45,7 +45,45 @@ function Get-GoogleDrivePath {
     return $null
 }
 
-$localPath = Resolve-Path (Join-Path $PSScriptRoot "..")
+function Resolve-LocalRepoPath {
+    $scriptParent = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+    $gdrive = Get-GoogleDrivePath
+
+    # Se o script NÃO estiver rodando de dentro do Google Drive e possuir .git, usa a própria pasta
+    if (($null -eq $gdrive -or $scriptParent.TrimEnd('\') -ne $gdrive.TrimEnd('\')) -and (Test-Path (Join-Path $scriptParent ".git"))) {
+        return $scriptParent
+    }
+
+    # Caso tenha sido chamado de dentro do Google Drive ou de fora, localiza o repositório local real no PC
+    $candidates = @(
+        (Join-Path $env:USERPROFILE "OneDrive\Documentos\antigravity1"),
+        (Join-Path $env:USERPROFILE "OneDrive\Documents\antigravity1"),
+        (Join-Path $env:USERPROFILE "Documents\antigravity1"),
+        (Join-Path $env:USERPROFILE "Documentos\antigravity1"),
+        (Join-Path $env:USERPROFILE "Desktop\antigravity1"),
+        (Join-Path $env:USERPROFILE "OneDrive\Área de Trabalho\antigravity1"),
+        "C:\antigravity1"
+    )
+
+    foreach ($c in $candidates) {
+        if (Test-Path (Join-Path $c ".git")) {
+            return (Resolve-Path $c).Path
+        }
+    }
+
+    # Se este computador ainda não tiver o clone local em Documentos, clona automaticamente do GitHub!
+    $defaultTarget = if (Test-Path (Join-Path $env:USERPROFILE "OneDrive\Documentos")) {
+        Join-Path $env:USERPROFILE "OneDrive\Documentos\antigravity1"
+    } else {
+        Join-Path $env:USERPROFILE "Documents\antigravity1"
+    }
+
+    Write-Host "Repositório local ainda não encontrado neste PC. Clonando automaticamente em: $defaultTarget..." -ForegroundColor Yellow
+    git clone "https://github.com/kombat-motos/kombat-moto-pe-as-antigravity.git" "$defaultTarget"
+    return (Resolve-Path $defaultTarget).Path
+}
+
+$localPath = Resolve-LocalRepoPath
 Set-Location $localPath
 
 Write-Step "1. SINCRONIZANDO COM GITHUB (origin/main) [$Mode]"
@@ -83,11 +121,14 @@ try {
         Write-Host "Branch local já está alinhado com o GitHub (0 commits atrás)." -ForegroundColor Green
     }
 
-    # Se package.json mudou após o pull, instala dependências automaticamente
+    # Se package.json mudou após o pull, instala dependências automaticamente (se npm estiver disponível)
     $pkgAfter = if (Test-Path "package.json") { (Get-FileHash "package.json").Hash } else { "" }
     if ($pkgBefore -ne $pkgAfter -and $pkgAfter -ne "") {
-        Write-Host "package.json atualizado! Executando npm install..." -ForegroundColor Yellow
-        & npm.cmd install
+        $npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
+        if ($npmCmd) {
+            Write-Host "package.json atualizado! Executando npm install..." -ForegroundColor Yellow
+            & $npmCmd.Source install
+        }
     }
 
     if ($Mode -eq "push" -or $Mode -eq "both") {
@@ -111,10 +152,19 @@ if ($Mode -eq "push" -or $Mode -eq "both") {
 
     if (-not $gdrivePath) {
         Write-Warning "Google Drive não encontrado montado neste computador. GitHub foi sincronizado com sucesso."
+    } elseif ($gdrivePath.TrimEnd('\') -eq $localPath.TrimEnd('\')) {
+        Write-Host "Diretório atual já é o Google Drive ($gdrivePath)." -ForegroundColor Yellow
     } else {
         Write-Host "Google Drive detectado em: $gdrivePath" -ForegroundColor Green
         if (-not (Test-Path $gdrivePath)) {
             New-Item -ItemType Directory -Path $gdrivePath -Force | Out-Null
+        }
+
+        # Remove .git antigo dentro do espelho do Google Drive caso exista (evita travamentos e conflitos)
+        $legacyGitInDrive = Join-Path $gdrivePath ".git"
+        if (Test-Path $legacyGitInDrive) {
+            Write-Host "Limpando pasta .git antiga do espelho Google Drive para acelerar sincronização..." -ForegroundColor Gray
+            cmd.exe /c "rmdir /s /q `"$legacyGitInDrive`"" 2>$null | Out-Null
         }
 
         $cleanLocal = $localPath.ToString().TrimEnd('\')
