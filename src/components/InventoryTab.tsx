@@ -491,6 +491,31 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
         totalFiltered={sortedAndFilteredProducts.length}
       />
 
+      {/* ── Integração Kombat Inventário Pro: Produto não localizado ── */}
+      {!loading && sortedAndFilteredProducts.length === 0 && searchTerm.trim().length >= 4 && (
+        <div className="p-4 rounded-xl bg-red-950/40 border border-red-600/50 flex flex-col sm:flex-row items-center justify-between gap-3">
+          <div className="text-sm font-bold text-red-200">
+            PRODUTO NÃO LOCALIZADO. DESEJA CADASTRAR?
+            <span className="block text-xs font-normal text-slate-400 mt-0.5">
+              Código/termo pesquisado: <strong className="text-white font-mono">{searchTerm.trim()}</strong>
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const cleaned = searchTerm.trim();
+              if (/^\d{4,14}$/.test(cleaned)) {
+                sessionStorage.setItem('kombat_smart_prefill_barcode', cleaned);
+              }
+              onAddProduct();
+            }}
+            className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-black whitespace-nowrap cursor-pointer"
+          >
+            Cadastrar agora (Smart Cadastro)
+          </button>
+        </div>
+      )}
+
       {/* ── 3. Visualização em Lista ou Cards ── */}
       {inventoryView === 'list' ? (
         <StockListView

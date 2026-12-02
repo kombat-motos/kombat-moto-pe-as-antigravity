@@ -29,9 +29,12 @@ import {
   Eye,
   Check,
   Edit2,
-  PlusCircle
+  PlusCircle,
+  Camera
 } from 'lucide-react';
 import { Product } from '../stock/types';
+import { SmartCadastroModal } from './SmartCadastroModal';
+import { FieldProvenance } from '../../utils/smartCadastroEngine';
 
 export interface ProductVariant {
   id?: number;
@@ -132,6 +135,62 @@ export const ProductRegistrationModalERP: React.FC<ProductRegistrationModalERPPr
   const [isSaving, setIsSaving] = useState(false);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [isFullMode, setIsFullMode] = useState(true);
+
+  // KOMBAT SMART CADASTRO — Estado do modal, procedência de campos, referência da etiqueta e modo em lote
+  const [isSmartCadastroOpen, setIsSmartCadastroOpen] = useState(false);
+
+  // Pré-preenche código de barras vindo do Kombat Inventário Pro (sem duplicar entrada de estoque)
+  useEffect(() => {
+    if (isOpen && !productToEdit) {
+      const prefillBarcode = sessionStorage.getItem('kombat_smart_prefill_barcode');
+      if (prefillBarcode) {
+        sessionStorage.removeItem('kombat_smart_prefill_barcode');
+        setFormData(prev => ({ ...prev, barcode: prefillBarcode }));
+        setFieldProvenance(prev => ({
+          ...prev,
+          barcode: { confidence: 'green', origin: 'scanner', note: 'Recebido do Kombat Inventário Pro' }
+        }));
+      }
+    }
+  }, [isOpen, productToEdit]);
+  const [fieldProvenance, setFieldProvenance] = useState<Record<string, FieldProvenance>>({});
+  const [labelReferenceImage, setLabelReferenceImage] = useState<string>('');
+  const [batchMode, setBatchMode] = useState(false);
+  const [batchSticky, setBatchSticky] = useState({
+    distributor: true,
+    brand: true,
+    category: true,
+    location: true,
+    unit: true
+  });
+
+  const renderFieldBadge = (key: string) => {
+    const prov = fieldProvenance[key];
+    if (!prov) return null;
+    const colorMap: Record<string, string> = {
+      green: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',
+      yellow: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
+      red: 'bg-red-500/20 text-red-300 border-red-500/40',
+      gray: 'bg-slate-600/30 text-slate-300 border-slate-500/40'
+    };
+    const originLabel: Record<string, string> = {
+      scanner: 'Scanner',
+      ocr: 'OCR',
+      database: 'Banco',
+      xml: 'XML',
+      ozzy_ia: 'Ozzy IA',
+      manual: 'Manual'
+    };
+    return (
+      <span
+        className={`ml-2 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold border ${colorMap[prov.confidence] || colorMap.gray}`}
+        title={prov.note || `Origem: ${originLabel[prov.origin] || prov.origin}`}
+      >
+        <span className={`w-1.5 h-1.5 rounded-full ${prov.confidence === 'green' ? 'bg-emerald-400' : prov.confidence === 'yellow' ? 'bg-amber-400' : prov.confidence === 'red' ? 'bg-red-400' : 'bg-slate-400'}`} />
+        {originLabel[prov.origin] || prov.origin}
+      </span>
+    );
+  };
 
   // Estado para Modal de Variação Individual (Adicionar / Editar)
   const [isVariantModalOpen, setIsVariantModalOpen] = useState(false);
@@ -919,13 +978,37 @@ export const ProductRegistrationModalERP: React.FC<ProductRegistrationModalERPPr
         onProductSaved({ ...formData, id: resData.id, has_variants: payload.product.has_variants, variants });
       }
 
-      if (andCreateNext) {
+      if (andCreateNext || batchMode) {
+        const preserved = batchMode
+          ? {
+              distributor: batchSticky.distributor ? formData.distributor : '',
+              brand: batchSticky.brand ? formData.brand : '',
+              category: batchSticky.category ? formData.category : '',
+              location: batchSticky.location ? formData.location : '',
+              unit: batchSticky.unit ? formData.unit : 'Unitário'
+            }
+          : null;
         resetForm();
+        setFieldProvenance({});
+        setLabelReferenceImage('');
+        if (preserved) {
+          setFormData(prev => ({
+            ...prev,
+            ...preserved,
+            barcode: '',
+            sku: '',
+            alt_code: ''
+          }));
+        }
         if (onResetToNewProduct) {
           onResetToNewProduct();
         }
         setActiveTab('geral');
-        alert('Produto gravado com sucesso! Tela limpa pronta para cadastrar o próximo produto.');
+        if (batchMode) {
+          setIsSmartCadastroOpen(true);
+        } else {
+          alert('Produto gravado com sucesso! Tela limpa pronta para cadastrar o próximo produto.');
+        }
       } else {
         onClose();
       }
@@ -979,6 +1062,21 @@ export const ProductRegistrationModalERP: React.FC<ProductRegistrationModalERPPr
           </div>
 
           <div className="flex items-center gap-2">
+            {/* Toggle Modo Lote (Cadastro Sequencial) */}
+            <button
+              type="button"
+              onClick={() => setBatchMode(v => !v)}
+              className={`px-3 py-1.5 text-xs font-bold rounded-lg flex items-center gap-1.5 transition-all cursor-pointer border ${
+                batchMode
+                  ? 'bg-red-600 text-white border-red-400 shadow-md shadow-red-950/50'
+                  : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
+              }`}
+              title="Ativa cadastro sequencial mantendo Fornecedor, Marca, Categoria, Localização e Unidade (nunca repete EAN ou SKU)"
+            >
+              <Layers size={14} />
+              {batchMode ? 'Modo Lote: ATIVO' : 'Modo Lote'}
+            </button>
+
             {/* Botão Cadastrar Próximo Produto */}
             <button
               type="button"
@@ -1159,17 +1257,31 @@ export const ProductRegistrationModalERP: React.FC<ProductRegistrationModalERPPr
                   </div>
 
                   <div>
-                    <label className="block text-xs font-bold text-slate-300 mb-1.5">Marca / Fabricante</label>
-                    <input
-                      type="text"
-                      placeholder="Ex: Honda, Pirelli, Pro Tork"
-                      className="w-full px-3.5 py-2.5 bg-slate-900 border border-slate-700 rounded-xl text-sm text-white focus:ring-2 focus:ring-rose-500/30 focus:border-rose-500 outline-none transition-all font-medium"
-                      value={formData.brand}
-                      onChange={e => {
-                        setFormData({ ...formData, brand: e.target.value });
-                        setHasUnsavedChanges(true);
-                      }}
-                    />
+                    <label className="block text-xs font-bold text-slate-300 mb-1.5">
+                      Marca / Fabricante
+                      {renderFieldBadge('brand')}
+                    </label>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        placeholder="Ex: Honda, Pirelli, Pro Tork"
+                        className="flex-1 px-3.5 py-2.5 bg-slate-900 border border-slate-700 rounded-xl text-sm text-white focus:ring-2 focus:ring-rose-500/30 focus:border-rose-500 outline-none transition-all font-medium"
+                        value={formData.brand}
+                        onChange={e => {
+                          setFormData({ ...formData, brand: e.target.value });
+                          setHasUnsavedChanges(true);
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setIsSmartCadastroOpen(true)}
+                        className="px-3.5 py-2.5 rounded-xl bg-red-600 hover:bg-red-500 active:scale-[0.98] text-white text-xs font-black tracking-wide flex items-center justify-center gap-2 shadow-lg shadow-red-900/40 border border-red-400/40 transition-all whitespace-nowrap cursor-pointer"
+                        title="Fotografar etiqueta, escanear código de barras, importar XML NF-e ou interpretar com Ozzy IA"
+                      >
+                        <Camera className="w-4 h-4 shrink-0" />
+                        CADASTRAR PELA ETIQUETA
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -2886,6 +2998,45 @@ export const ProductRegistrationModalERP: React.FC<ProductRegistrationModalERPPr
             </div>
           </div>
         )}
+        {/* KOMBAT SMART CADASTRO MODAL */}
+        <SmartCadastroModal
+          isOpen={isSmartCadastroOpen}
+          onClose={() => setIsSmartCadastroOpen(false)}
+          onApplyFields={({ fields, provenance, labelReferenceImage: refImg, productMainPhoto }) => {
+            setFormData(prev => {
+              const autoSku =
+                prev.sku ||
+                (fields.alt_code
+                  ? `KMB-${String(fields.alt_code).replace(/[^A-Z0-9]/gi, '').slice(0, 10).toUpperCase()}`
+                  : `KMB-${Date.now().toString().slice(-6)}`);
+              return {
+                ...prev,
+                description: fields.description || prev.description,
+                brand: fields.brand || prev.brand,
+                category: fields.category || prev.category,
+                unit: fields.unit || prev.unit,
+                application: fields.application || prev.application,
+                barcode: fields.barcode || prev.barcode,
+                alt_code: fields.alt_code || fields.reference || prev.alt_code,
+                sku: autoSku,
+                ncm: fields.ncm || prev.ncm,
+                cest: fields.cest || prev.cest,
+                // Foto principal somente quando o operador fotografar a PEÇA (nunca a etiqueta!)
+                image_url: productMainPhoto || prev.image_url
+              };
+            });
+            if (Object.keys(provenance || {}).length > 0) {
+              setFieldProvenance(prev => ({ ...prev, ...provenance }));
+            }
+            if (refImg) {
+              setLabelReferenceImage(refImg);
+            }
+            setHasUnsavedChanges(true);
+          }}
+          onXmlImported={() => {
+            if (onProductSaved) onProductSaved(null);
+          }}
+        />
       </div>
     </div>
   );

@@ -30,6 +30,7 @@ import { createServicesCenterRouter } from "./server/modules/services/services.r
 import { runOzzyMigration } from "./server/modules/ozzy/ozzy.migration.js";
 import { OzzyService } from "./server/modules/ozzy/ozzy.service.js";
 import { createOzzyRouter } from "./server/modules/ozzy/ozzy.routes.js";
+import { createSmartCadastroRouter } from "./server/modules/smart-cadastro/smart-cadastro.routes.js";
 import OpenAI from "openai";
 import { sanitizeOpenAIError } from "./server/modules/ozzy/ozzy.openai.js";
 import { Jimp } from "jimp";
@@ -1806,6 +1807,9 @@ async function startServer() {
     authenticateToken,
     hasPermission
   }));
+
+  // KOMBAT SMART CADASTRO — Cadastro Inteligente por Foto, Scanner, OCR e XML NF-e
+  app.use("/api/smart-cadastro", createSmartCadastroRouter(db, authenticateToken));
 
   // Tarefa agendada em background para varredura proativa de alertas da Ozzy (não depende do chat aberto)
   const runOzzyBackgroundAlerts = () => {
