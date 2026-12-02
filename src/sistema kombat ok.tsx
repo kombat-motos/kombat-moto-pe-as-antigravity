@@ -78,7 +78,7 @@ import FinancialTab from './components/FinancialTab';
 import { CatalogAdminPanel } from './components/catalog/CatalogAdminPanel';
 import CRMTab from './components/CRMTab';
 import OSTab from './components/OSTab';
-import AIInstructionsDashboard from './components/ai-instructions/AIInstructionsDashboard';
+import OzzyCenterModule from './components/ozzy/OzzyCenterModule';
 import { AgendamentosDashboard } from './components/Agendamentos/AgendamentosDashboard';
 import { motion, AnimatePresence } from 'motion/react';
 import BillingAutomationBox from './components/BillingAutomationBox';
@@ -8084,7 +8084,7 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                 {activeTab === 'mechanics' && 'Gestão de Mecânicos'}
                 {activeTab === 'quotes' && 'Orçamentos Profissionais'}
                 {activeTab === 'settings' && (settingsActiveSection === 'usuarios' ? 'Usuários e Permissões' : 'Configurações do Sistema')}
-                {activeTab === 'ai_instructions' && 'Central de Instruções da IA'}
+                {activeTab === 'ai_instructions' && 'OZZY IA 2.0 — Central de Inteligência'}
               </h2>
               <p className="text-slate-500 dark:text-slate-400">
                 {new Date().toLocaleDateString('pt-BR', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}
@@ -8253,7 +8253,7 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                 {activeTab === 'mechanics' && renderMechanics()}
                 {activeTab === 'quotes' && renderQuotes()}
                 {activeTab === 'settings' && renderSettings()}
-                {activeTab === 'ai_instructions' && <AIInstructionsDashboard />}
+                {activeTab === 'ai_instructions' && <OzzyCenterModule />}
               </>
             )}
           </motion.div>

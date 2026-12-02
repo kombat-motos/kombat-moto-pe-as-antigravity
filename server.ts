@@ -27,6 +27,9 @@ import { createPublicFeesRouter, createAdminFeesRouter } from "./server/modules/
 import { runServicesMigration } from "./server/modules/services/services.migration.js";
 import { ServicesService } from "./server/modules/services/services.service.js";
 import { createServicesCenterRouter } from "./server/modules/services/services.routes.js";
+import { runOzzyMigration } from "./server/modules/ozzy/ozzy.migration.js";
+import { OzzyService } from "./server/modules/ozzy/ozzy.service.js";
+import { createOzzyRouter } from "./server/modules/ozzy/ozzy.routes.js";
 import { Jimp } from "jimp";
 import jsQR from "jsqr";
 import { readBarcodesFromImageFile } from "zxing-wasm";
@@ -1791,6 +1794,30 @@ async function startServer() {
     requirePermission,
     hasPermission
   }));
+
+  // OZZY IA 2.0 — Central de Inteligência Empresarial Kombat Moto Peças
+  const ozzyMig = runOzzyMigration(db);
+  console.log('[OZZY IA 2.0 MIGRATION]', JSON.stringify(ozzyMig));
+  const ozzyService = new OzzyService(db);
+  app.use("/api/ozzy", createOzzyRouter({
+    service: ozzyService,
+    authenticateToken,
+    hasPermission
+  }));
+
+  // Tarefa agendada em background para varredura proativa de alertas da Ozzy (não depende do chat aberto)
+  const runOzzyBackgroundAlerts = () => {
+    try {
+      const users = db.prepare("SELECT DISTINCT id FROM users").all() as { id: number }[];
+      for (const u of users) {
+        ozzyService.analytics.runAlertSweep(u.id);
+      }
+    } catch (err) {
+      console.warn('[OZZY ALERTS SWEEP]', err);
+    }
+  };
+  setTimeout(runOzzyBackgroundAlerts, 5000);
+  setInterval(runOzzyBackgroundAlerts, 30 * 60 * 1000);
 
   // Dynamic SEO Sitemap for public catalog & products
   app.get("/sitemap.xml", (req, res) => {
