@@ -36,6 +36,7 @@ import { ConfiguracoesCobrancaModal } from '../cobranca/ConfiguracoesCobrancaMod
 import { generateConsolidatedPDF } from '../cobranca/CobrancaPDFGenerator';
 import { CustomerDebtGroup as LegacyDebtGroup, CollectionSettingsV4 } from '../cobranca/types';
 import { FeesAndPaymentsTab } from '../fees/FeesAndPaymentsTab';
+import { DueTodayTab } from './DueTodayTab';
 import Modal from '../Modal';
 
 export type FinancialSubTab =
@@ -46,7 +47,8 @@ export type FinancialSubTab =
   | 'historico'
   | 'caixa'
   | 'relatorios'
-  | 'taxas';
+  | 'taxas'
+  | 'vencimentos_dia';
 
 export interface UnifiedFinancialModuleProps {
   sales?: any[];
@@ -154,6 +156,17 @@ export const UnifiedFinancialModule: React.FC<UnifiedFinancialModuleProps> = ({
   const [accountsPayable, setAccountsPayable] = useState<any[]>([]);
   const [collectionSettings, setCollectionSettings] = useState<CollectionSettingsV4 | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [dueTodayCount, setDueTodayCount] = useState<number>(0);
+  const [dueTodayRefreshTick, setDueTodayRefreshTick] = useState<number>(0);
+
+  useEffect(() => {
+    fetch('/api/financial/due-today?preset=hoje', { headers: authHeaders() })
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (data?.kpis) setDueTodayCount(Number(data.kpis.customers_due_today_count || 0));
+      })
+      .catch(() => {});
+  }, [dueTodayRefreshTick]);
 
   // Filters: Contas a Receber
   const [recSearch, setRecSearch] = useState('');
@@ -696,7 +709,8 @@ export const UnifiedFinancialModule: React.FC<UnifiedFinancialModuleProps> = ({
     { id: 'historico', label: 'Histórico de recebimentos', icon: <Receipt size={16} /> },
     { id: 'caixa', label: 'Fluxo de caixa', icon: <Wallet size={16} /> },
     { id: 'relatorios', label: 'Relatórios financeiros', icon: <FileSpreadsheet size={16} /> },
-    { id: 'taxas', label: 'Taxas e pagamentos', icon: <CreditCard size={16} /> }
+    { id: 'taxas', label: 'Taxas e pagamentos', icon: <CreditCard size={16} /> },
+    { id: 'vencimentos_dia', label: 'Vencimentos do Dia', icon: <Calendar size={16} />, badge: dueTodayCount }
   ];
 
   const pixKey = collectionSettings?.pix_key || companyData?.cnpj || companyData?.telefone || '12.802.931/0001-92';
@@ -1936,6 +1950,17 @@ export const UnifiedFinancialModule: React.FC<UnifiedFinancialModuleProps> = ({
         <FeesAndPaymentsTab currentUser={currentUser} />
       )}
 
+      {activeTab === 'vencimentos_dia' && (
+        <DueTodayTab
+          formatBRL={formatMoneyBRL}
+          onOpenReceivePayment={(customerId, creditId) =>
+            setReceiveModalState({ isOpen: true, customerId, creditId: creditId || null })
+          }
+          onCountChange={setDueTodayCount}
+          refreshTrigger={dueTodayRefreshTick}
+        />
+      )}
+
       {/* ================================================================= */}
       {/* MODALS UNIFICADOS                                                 */}
       {/* ================================================================= */}
@@ -1948,6 +1973,7 @@ export const UnifiedFinancialModule: React.FC<UnifiedFinancialModuleProps> = ({
         currentUser={currentUser}
         onPaymentSuccess={(receipt) => {
           setReceiptModalData(receipt);
+          setDueTodayRefreshTick(t => t + 1);
           handleRefreshAll();
         }}
       />

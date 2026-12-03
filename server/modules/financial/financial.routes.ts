@@ -4,6 +4,7 @@
 import { Router, Request, Response, NextFunction } from "express";
 import { FinancialService, FinancialValidationError } from "./financial.service.js";
 import { FeesService } from "../fees/fees.service.js";
+import { DueTodayService } from "./due-today.service.js";
 
 export interface FinancialRouterDeps {
   service: FinancialService;
@@ -276,6 +277,54 @@ export function createFinancialRouter(deps: FinancialRouterDeps): Router {
     try {
       res.setHeader('Cache-Control', 'no-store');
       res.json(service.runIntegrityAudit());
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  // 12. Central de Vencimentos do Dia (integrada à fonte única de Contas a Receber / Cobrança)
+  const dueTodayService = new DueTodayService((service as any).db);
+
+  router.get('/due-today', authenticateToken, requireFinancialRead, (req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const data = dueTodayService.getDueSummaryAndList({
+        preset: (typeof req.query.preset === 'string' ? req.query.preset : 'hoje') as any,
+        startDate: typeof req.query.startDate === 'string' ? req.query.startDate : undefined,
+        endDate: typeof req.query.endDate === 'string' ? req.query.endDate : undefined,
+        collectionFilter: (typeof req.query.collectionFilter === 'string' ? req.query.collectionFilter : 'todos') as any,
+        search: typeof req.query.search === 'string' ? req.query.search : undefined,
+        includePaid: req.query.includePaid === 'true'
+      });
+      res.json(data);
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  router.post('/due-today/confirm-collection', authenticateToken, requireFinancialRead, (req, res) => {
+    try {
+      const user = (req as any).user || {};
+      const responsible = String(user.name || user.username || user.email || 'Operador');
+      const log = dueTodayService.confirmCollection(req.body || {}, responsible);
+      res.json({ success: true, log });
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  router.get('/due-today/template', authenticateToken, requireFinancialRead, (_req, res) => {
+    try {
+      res.json({ template: dueTodayService.getTemplate() });
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  router.put('/due-today/template', authenticateToken, requireFinancialRead, (req, res) => {
+    try {
+      const saved = dueTodayService.saveTemplate(String(req.body?.template || ''));
+      res.json({ success: true, template: saved });
     } catch (err) {
       handleErr(res, err);
     }
