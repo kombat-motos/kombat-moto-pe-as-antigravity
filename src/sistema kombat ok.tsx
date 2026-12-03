@@ -113,6 +113,7 @@ import UserManagementModule from './components/UserManagementModule';
 import ProductRegistrationModalERP from './components/products/ProductRegistrationModalERP';
 import ProductVariantSelectorModal from './components/products/ProductVariantSelectorModal';
 import ServicesCenterModule from './components/services/ServicesCenterModule';
+import { KombatInventarioProModal } from './components/Inventory/KombatInventarioProModal';
 
 import * as XLSX from 'xlsx';
 import { saveAs } from 'file-saver';
@@ -7082,6 +7083,21 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
   );
 
   const renderManualInventory = () => (
+    <KombatInventarioProModal
+      isOpen={true}
+      onClose={() => setActiveTab('inventory')}
+      products={products}
+      onInventoryUpdated={fetchData}
+      onRegisterMissingBarcode={(code) => {
+        sessionStorage.setItem('kombat_smart_prefill_barcode', code);
+        setEditingProduct(null);
+        setIsProductModalOpen(true);
+        setActiveTab('inventory');
+      }}
+    />
+  );
+
+  const _legacyRenderManualInventoryUnused = () => (
     <div className="space-y-6 max-w-4xl mx-auto">
       <div className="bg-emerald-600 p-8 rounded-3xl shadow-2xl text-white relative overflow-hidden">
         <div className="relative z-10">
@@ -8159,7 +8175,7 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
                 {activeTab === 'dashboard' && 'Bem-vindo de volta!'}
                 {activeTab === 'customers' && 'Gestão de Clientes'}
                 {activeTab === 'inventory' && 'Controle de Estoque'}
-                {activeTab === 'manual_inventory' && 'Contagem Rápida (Estoque)'}
+                {activeTab === 'manual_inventory' && 'KOMBAT INVENTÁRIO PRO'}
                 {activeTab === 'services' && 'Central de Serviços e Mão de Obra'}
                 {activeTab === 'agendamentos' && 'Gestão da Oficina e Pátio'}
                 {activeTab === 'crm' && 'CRM de Vendas'}

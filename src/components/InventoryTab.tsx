@@ -6,7 +6,7 @@ import { StockListView } from './stock/StockListView';
 import { StockCardView } from './stock/StockCardView';
 import { ProductDetailsDrawer } from './stock/ProductDetailsDrawer';
 import { BulkCategoryModal } from './stock/BulkCategoryModal';
-import { KombatInventarioProModal } from './inventory/KombatInventarioProModal';
+import { KombatInventarioProModal } from './Inventory/KombatInventarioProModal';
 
 interface InventoryTabProps {
   products: Product[];
