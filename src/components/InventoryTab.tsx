@@ -6,6 +6,7 @@ import { StockListView } from './stock/StockListView';
 import { StockCardView } from './stock/StockCardView';
 import { ProductDetailsDrawer } from './stock/ProductDetailsDrawer';
 import { BulkCategoryModal } from './stock/BulkCategoryModal';
+import { KombatInventarioProModal } from './inventory/KombatInventarioProModal';
 
 interface InventoryTabProps {
   products: Product[];
@@ -136,6 +137,7 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
   // Ficha Completa do Produto (Drawer)
   const [drawerProduct, setDrawerProduct] = useState<Product | null>(null);
   const [isBulkCategoryModalOpen, setIsBulkCategoryModalOpen] = useState(false);
+  const [isInventarioProOpen, setIsInventarioProOpen] = useState(false);
 
   // Filtros Avançados
   const [advancedFilters, setAdvancedFilters] = useState<AdvancedFiltersState>({
@@ -479,7 +481,7 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
         onRefresh={fetchData}
         onImportExcel={handleImportProducts}
         onExportExcel={handleDownloadExcel}
-        onOpenQuickInventory={() => setIsQuickInventoryOpen(true)}
+        onOpenQuickInventory={() => setIsInventarioProOpen(true)}
         onOpenMassPriceUpdate={() => setIsMassUpdateModalOpen(true)}
         onOpenMassCreditUpdate={() => setIsMassCreditUpdateModalOpen(true)}
         onOpenMassWholesaleUpdate={setIsMassWholesaleUpdateModalOpen ? () => setIsMassWholesaleUpdateModalOpen(true) : undefined}
@@ -571,6 +573,18 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
         onSuccess={() => {
           setSelectedProductIds([]);
           fetchData();
+        }}
+      />
+
+      {/* ── 6. KOMBAT INVENTÁRIO PRO (Coletor PWA iPhone 15 Pro + Central Administrativa) ── */}
+      <KombatInventarioProModal
+        isOpen={isInventarioProOpen}
+        onClose={() => setIsInventarioProOpen(false)}
+        products={products}
+        onInventoryUpdated={fetchData}
+        onRegisterMissingBarcode={(code) => {
+          sessionStorage.setItem('kombat_smart_prefill_barcode', code);
+          onAddProduct();
         }}
       />
     </div>

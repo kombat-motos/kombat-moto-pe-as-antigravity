@@ -1,0 +1,10 @@
+{
+  "name": "Kombat Moto Peças — Inventário Pro & ERP",
+  "short_name": "Kombat Pro",
+  "description": "Sistema oficial Kombat Moto Peças com Kombat Inventário Pro e Smart Cadastro para iPhone.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#09090b",
+  "theme_color": "#dc2626",
+  "orientation": "portrait-primary"
+}
