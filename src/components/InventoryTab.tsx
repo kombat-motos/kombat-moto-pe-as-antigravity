@@ -7,6 +7,8 @@ import { StockCardView } from './stock/StockCardView';
 import { ProductDetailsDrawer } from './stock/ProductDetailsDrawer';
 import { BulkCategoryModal } from './stock/BulkCategoryModal';
 import { KombatInventarioProModal } from './Inventory/KombatInventarioProModal';
+import LabelAssistantModal from './labels/LabelAssistantModal';
+import { LabelPrintableItem } from '../utils/variantLabelHelper';
 
 interface InventoryTabProps {
   products: Product[];
@@ -138,6 +140,8 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
   const [drawerProduct, setDrawerProduct] = useState<Product | null>(null);
   const [isBulkCategoryModalOpen, setIsBulkCategoryModalOpen] = useState(false);
   const [isInventarioProOpen, setIsInventarioProOpen] = useState(false);
+  const [variantLabelSingle, setVariantLabelSingle] = useState<LabelPrintableItem | null>(null);
+  const [variantLabelBatch, setVariantLabelBatch] = useState<LabelPrintableItem[]>([]);
 
   // Filtros Avançados
   const [advancedFilters, setAdvancedFilters] = useState<AdvancedFiltersState>({
@@ -529,6 +533,14 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
           onEditProduct={handleEditProduct}
           onCloneProduct={handleCloneProduct}
           onDeleteProduct={handleDeleteProduct}
+          onPrintVariantLabel={(item) => {
+            setVariantLabelBatch([]);
+            setVariantLabelSingle(item);
+          }}
+          onPrintVariantBatch={(items) => {
+            setVariantLabelSingle(items[0] || null);
+            setVariantLabelBatch(items);
+          }}
           formatBRL={formatBRL}
           loading={loading}
           sortField={sortField}
@@ -544,6 +556,14 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
           onEditProduct={handleEditProduct}
           onCloneProduct={handleCloneProduct}
           onDeleteProduct={handleDeleteProduct}
+          onPrintVariantLabel={(item) => {
+            setVariantLabelBatch([]);
+            setVariantLabelSingle(item);
+          }}
+          onPrintVariantBatch={(items) => {
+            setVariantLabelSingle(items[0] || null);
+            setVariantLabelBatch(items);
+          }}
           formatBRL={formatBRL}
         />
       )}
@@ -586,6 +606,18 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
           sessionStorage.setItem('kombat_smart_prefill_barcode', code);
           onAddProduct();
         }}
+      />
+
+      {/* ── 7. Impressão de Etiquetas Individual / Lote para Variações ── */}
+      <LabelAssistantModal
+        isOpen={Boolean(variantLabelSingle) || variantLabelBatch.length > 0}
+        onClose={() => {
+          setVariantLabelSingle(null);
+          setVariantLabelBatch([]);
+        }}
+        product={variantLabelSingle}
+        products={products}
+        batchItems={variantLabelBatch}
       />
     </div>
   );

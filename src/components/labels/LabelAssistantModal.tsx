@@ -31,8 +31,13 @@ import {
   getDefaultCalibration,
   getDefaultSheetTracker
 } from './types';
+import {
+  LabelPrintableItem,
+  flattenProductsAndVariantsForLabels,
+  generateInternalVariantBarcode
+} from '../../utils/variantLabelHelper';
 
-interface ProductLike {
+interface ProductLike extends LabelPrintableItem {
   id?: number | string;
   description: string;
   sku?: string;
@@ -43,6 +48,7 @@ interface ProductLike {
   sale_price?: number;
   sale_price_credit?: number;
   sale_price_wholesale?: number;
+  variants?: any[];
 }
 
 interface LabelAssistantModalProps {
@@ -50,13 +56,15 @@ interface LabelAssistantModalProps {
   onClose: () => void;
   product?: ProductLike | null;
   products?: ProductLike[];
+  batchItems?: LabelPrintableItem[];
 }
 
 export default function LabelAssistantModal({
   isOpen,
   onClose,
   product: initialProduct,
-  products = []
+  products = [],
+  batchItems = []
 }: LabelAssistantModalProps) {
   // Modelos disponíveis (padrão Kombat + personalizados)
   const [models, setModels] = useState<LabelModel[]>(KOMBAT_LABEL_MODELS);
@@ -68,6 +76,28 @@ export default function LabelAssistantModal({
   // Produto em edição/impressão
   const [selectedProduct, setSelectedProduct] = useState<ProductLike | null>(initialProduct || null);
   const [productSearch, setProductSearch] = useState('');
+  const [batchQueue, setBatchQueue] = useState<LabelPrintableItem[]>(batchItems || []);
+  const [batchIndex, setBatchIndex] = useState<number>(0);
+
+  // Catálogo unificado: produtos principais + todas as variações individuais
+  const printableCatalog = useMemo(() => flattenProductsAndVariantsForLabels(products), [products]);
+  const filteredCatalog = useMemo(() => {
+    const q = productSearch.trim().toLowerCase();
+    if (!q) return printableCatalog;
+    return printableCatalog.filter(item => (item.search_text || '').includes(q));
+  }, [printableCatalog, productSearch]);
+
+  useEffect(() => {
+    if (isOpen && batchItems && batchItems.length > 0) {
+      setBatchQueue(batchItems);
+      setBatchIndex(0);
+      setSelectedProduct(batchItems[0]);
+      setQuantity(Math.max(1, Number(batchItems[0].stock || 1)));
+    } else if (isOpen && initialProduct) {
+      setBatchQueue([]);
+      setSelectedProduct(initialProduct);
+    }
+  }, [isOpen, initialProduct, batchItems]);
 
   // Quantidade de etiquetas desejada
   const [quantity, setQuantity] = useState<number>(1);
@@ -1245,42 +1275,105 @@ export default function LabelAssistantModal({
                 <div className="p-4 bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-sm space-y-3">
                   <div className="flex items-center justify-between">
                     <label className="text-xs font-black uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                      Peça Selecionada
+                      Peça / Variação Selecionada
                     </label>
-                    {products.length > 1 && (
+                    {printableCatalog.length > 1 && (
                       <span className="text-[10px] text-slate-400">
-                        {products.length} produtos disponíveis
+                        {filteredCatalog.length} de {printableCatalog.length} itens (produtos + variações)
                       </span>
                     )}
                   </div>
 
-                  {/* Seletor/Busca de Produto caso queira trocar */}
-                  {products.length > 0 && (
-                    <select
-                      value={selectedProduct?.id || ''}
-                      onChange={(e) => {
-                        const found = products.find(p => String(p.id) === e.target.value);
-                        if (found) setSelectedProduct(found);
-                      }}
-                      className="w-full px-3 py-2 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-white outline-none"
-                    >
-                      {products.map(p => (
-                        <option key={p.id} value={p.id}>
-                          {p.description} ({p.sku || p.barcode || 'S/ SKU'})
-                        </option>
-                      ))}
-                    </select>
+                  {/* Navegação de Impressão em Lote de Variações */}
+                  {batchQueue.length > 1 && (
+                    <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 flex items-center justify-between gap-2 text-xs">
+                      <span className="font-bold text-rose-600 dark:text-rose-400">
+                        Lote de Variações: {batchIndex + 1} de {batchQueue.length}
+                      </span>
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          disabled={batchIndex <= 0}
+                          onClick={() => {
+                            const prevIdx = batchIndex - 1;
+                            setBatchIndex(prevIdx);
+                            setSelectedProduct(batchQueue[prevIdx]);
+                          }}
+                          className="px-2 py-1 rounded bg-slate-200 dark:bg-slate-700 disabled:opacity-40 font-bold"
+                        >
+                          Anterior
+                        </button>
+                        <button
+                          type="button"
+                          disabled={batchIndex >= batchQueue.length - 1}
+                          onClick={() => {
+                            const nextIdx = batchIndex + 1;
+                            setBatchIndex(nextIdx);
+                            setSelectedProduct(batchQueue[nextIdx]);
+                            setQuantity(Math.max(1, Number(batchQueue[nextIdx].stock || 1)));
+                          }}
+                          className="px-2 py-1 rounded bg-rose-600 text-white disabled:opacity-40 font-bold"
+                        >
+                          Próxima variação
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Busca por nome, SKU, código de barras, cor ou atributo */}
+                  {printableCatalog.length > 0 && (
+                    <div className="space-y-2">
+                      <input
+                        type="text"
+                        value={productSearch}
+                        onChange={(e) => setProductSearch(e.target.value)}
+                        placeholder="Buscar produto ou variação (nome, SKU, EAN, cor, modelo)..."
+                        className="w-full px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-white outline-none focus:border-rose-500"
+                      />
+                      <select
+                        value={selectedProduct?.id || ''}
+                        onChange={(e) => {
+                          const found = printableCatalog.find(p => String(p.id) === e.target.value);
+                          if (found) setSelectedProduct(found);
+                        }}
+                        className="w-full px-3 py-2 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-white outline-none"
+                      >
+                        {filteredCatalog.slice(0, 300).map(p => (
+                          <option key={p.id} value={p.id}>
+                            {p.is_variant ? `[VARIAÇÃO] ${p.description}` : p.description} ({p.sku || p.barcode || 'S/ SKU'})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   )}
 
                   {selectedProduct ? (
                     <div className="p-3 bg-slate-50 dark:bg-slate-900/60 rounded-xl space-y-1.5 border border-slate-100 dark:border-slate-800">
-                      <div className="font-extrabold text-sm text-slate-900 dark:text-white uppercase leading-snug">
-                        {selectedProduct.description}
+                      <div className="font-extrabold text-sm text-slate-900 dark:text-white uppercase leading-snug flex items-center gap-2">
+                        {selectedProduct.is_variant && (
+                          <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[9px] font-black shrink-0">VARIAÇÃO</span>
+                        )}
+                        <span>{selectedProduct.description}</span>
                       </div>
                       <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
                         <span>SKU: <strong>{selectedProduct.sku || 'S/ SKU'}</strong></span>
                         <span>Cód. Barras: <strong>{selectedProduct.barcode || 'S/ Código'}</strong></span>
                       </div>
+                      {selectedProduct.is_variant && !selectedProduct.barcode && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const generated = generateInternalVariantBarcode(
+                              selectedProduct.parent_product_id || 0,
+                              selectedProduct.variant_id || Date.now()
+                            );
+                            setSelectedProduct({ ...selectedProduct, barcode: generated });
+                          }}
+                          className="w-full py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-700 dark:text-amber-300 text-[11px] font-bold"
+                        >
+                          Gerar código de barras interno exclusivo para esta variação
+                        </button>
+                      )}
                       <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 pt-1 border-t border-slate-200 dark:border-slate-800">
                         <span>Marca: <strong>{selectedProduct.brand || 'Kombat'}</strong></span>
                         <span>Loc: <strong>{selectedProduct.location || 'Estoque Padrão'}</strong></span>

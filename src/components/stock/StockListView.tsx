@@ -12,9 +12,11 @@ import {
   MapPin,
   ChevronDown,
   ChevronRight,
-  Layers
+  Layers,
+  Printer
 } from 'lucide-react';
 import { Product, SortField, SortDirection } from './types';
+import { buildVariantLabelItem, LabelPrintableItem } from '../../utils/variantLabelHelper';
 
 interface StockListViewProps {
   products: Product[];
@@ -25,6 +27,8 @@ interface StockListViewProps {
   onEditProduct: (product: Product) => void;
   onCloneProduct: (product: Product) => void;
   onDeleteProduct: (id: number) => void;
+  onPrintVariantLabel?: (item: LabelPrintableItem) => void;
+  onPrintVariantBatch?: (items: LabelPrintableItem[]) => void;
   formatBRL: (val: number) => string;
   loading: boolean;
   sortField: SortField;
@@ -41,6 +45,8 @@ const StockListViewComponent: React.FC<StockListViewProps> = ({
   onEditProduct,
   onCloneProduct,
   onDeleteProduct,
+  onPrintVariantLabel,
+  onPrintVariantBatch,
   formatBRL,
   loading,
   sortField,
@@ -50,6 +56,11 @@ const StockListViewComponent: React.FC<StockListViewProps> = ({
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [displayCount, setDisplayCount] = useState(60);
   const [expandedProductIds, setExpandedProductIds] = useState<number[]>([]);
+  const [selectedVariantKeys, setSelectedVariantKeys] = useState<string[]>([]);
+
+  const toggleVariantKey = (key: string) => {
+    setSelectedVariantKeys(prev => (prev.includes(key) ? prev.filter(k => k !== key) : [...prev, key]));
+  };
 
   const toggleExpandVariants = (e: React.MouseEvent, productId: number) => {
     e.stopPropagation();
@@ -453,8 +464,53 @@ const StockListViewComponent: React.FC<StockListViewProps> = ({
                     </td>
                   </tr>
 
+                  {/* Barra de impressão em lote das variações expandidas */}
+                  {expandedProductIds.includes(product.id) && Array.isArray(product.variants) && product.variants.length > 0 && (onPrintVariantBatch || onPrintVariantLabel) && (
+                    <tr className="bg-rose-50/40 dark:bg-rose-950/20 border-l-4 border-l-rose-500 text-[11px]">
+                      <td colSpan={10} className="py-1.5 px-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold text-rose-700 dark:text-rose-300">
+                            Etiquetas das variações ({product.variants.length} opções):
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const selected = product.variants
+                                  .filter((v: any) => selectedVariantKeys.includes(`${product.id}:${v.id}`))
+                                  .map((v: any) => buildVariantLabelItem(product, v));
+                                if (selected.length === 0) {
+                                  alert('Marque ao menos uma variação nas caixas ao lado para imprimir em lote.');
+                                  return;
+                                }
+                                if (onPrintVariantBatch) onPrintVariantBatch(selected);
+                                else if (onPrintVariantLabel) onPrintVariantLabel(selected[0]);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold flex items-center gap-1 cursor-pointer"
+                            >
+                              <Printer size={12} /> Imprimir selecionadas
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const allItems = product.variants.map((v: any) => buildVariantLabelItem(product, v));
+                                if (onPrintVariantBatch) onPrintVariantBatch(allItems);
+                                else if (onPrintVariantLabel && allItems[0]) onPrintVariantLabel(allItems[0]);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold flex items-center gap-1 cursor-pointer"
+                            >
+                              <Printer size={12} /> Imprimir todas
+                            </button>
+                          </div>
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+
                   {/* Linhas filhas das variações expandidas */}
                   {expandedProductIds.includes(product.id) && Array.isArray(product.variants) && product.variants.map((v: any) => {
+                    const vKey = `${product.id}:${v.id}`;
+                    const isVarChecked = selectedVariantKeys.includes(vKey);
                     let varAttrs = '';
                     let parsedAttrs: Record<string, any> = {};
                     if (typeof v.attribute_combination === 'object' && v.attribute_combination) {
@@ -491,7 +547,15 @@ const StockListViewComponent: React.FC<StockListViewProps> = ({
                         key={`var-${product.id}-${v.id}`}
                         className="bg-slate-50/50 dark:bg-slate-900/60 text-xs border-l-4 border-l-rose-500 hover:bg-rose-50/20 dark:hover:bg-rose-950/10 transition-colors"
                       >
-                        <td className="py-1.5 px-3"></td>
+                        <td className="py-1.5 px-3 text-center">
+                          <input
+                            type="checkbox"
+                            checked={isVarChecked}
+                            onChange={() => toggleVariantKey(vKey)}
+                            title="Selecionar variação para impressão em lote"
+                            className="rounded border-slate-400 cursor-pointer"
+                          />
+                        </td>
                         <td className="py-1.5 px-2 text-center text-slate-400">↳</td>
                         <td className="py-1.5 px-4 font-medium text-slate-700 dark:text-slate-300">
                           <span className="font-bold text-rose-600 dark:text-rose-400 mr-2">Variação:</span>
@@ -534,7 +598,21 @@ const StockListViewComponent: React.FC<StockListViewProps> = ({
                             {v.stock} un.
                           </span>
                         </td>
-                        <td className="py-1.5 px-3 text-right"></td>
+                        <td className="py-1.5 px-3 text-right">
+                          {onPrintVariantLabel && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onPrintVariantLabel(buildVariantLabelItem(product, v));
+                              }}
+                              title="Imprimir etiqueta individual desta variação"
+                              className="p-1.5 rounded-lg bg-slate-200/80 dark:bg-slate-800 hover:bg-rose-600 hover:text-white text-slate-700 dark:text-slate-300 transition-colors cursor-pointer"
+                            >
+                              <Printer size={14} />
+                            </button>
+                          )}
+                        </td>
                       </tr>
                     );
                   })}
