@@ -456,16 +456,35 @@ const StockListViewComponent: React.FC<StockListViewProps> = ({
                   {/* Linhas filhas das variações expandidas */}
                   {expandedProductIds.includes(product.id) && Array.isArray(product.variants) && product.variants.map((v: any) => {
                     let varAttrs = '';
+                    let parsedAttrs: Record<string, any> = {};
                     if (typeof v.attribute_combination === 'object' && v.attribute_combination) {
-                      varAttrs = Object.entries(v.attribute_combination).map(([k, val]) => `${k}: ${val}`).join(' | ');
+                      parsedAttrs = v.attribute_combination;
+                      varAttrs = Object.entries(parsedAttrs).map(([k, val]) => `${k}: ${val}`).join(' | ');
                     } else if (typeof v.attribute_combination === 'string') {
                       try {
-                        const parsed = JSON.parse(v.attribute_combination);
-                        varAttrs = Object.entries(parsed).map(([k, val]) => `${k}: ${val}`).join(' | ');
+                        parsedAttrs = JSON.parse(v.attribute_combination) || {};
+                        varAttrs = Object.entries(parsedAttrs).map(([k, val]) => `${k}: ${val}`).join(' | ');
                       } catch (e) {
                         varAttrs = v.attribute_combination;
                       }
                     }
+
+                    const variantBrand =
+                      parsedAttrs.MARCA || parsedAttrs.Marca || parsedAttrs.marca || v.brand || product.brand || '';
+                    const variantApplication =
+                      parsedAttrs['APLICAÇÃO'] ||
+                      parsedAttrs['Aplicação'] ||
+                      parsedAttrs.aplicacao ||
+                      parsedAttrs.MODELO ||
+                      parsedAttrs.Modelo ||
+                      v.application ||
+                      product.application ||
+                      '';
+                    const variantLocation =
+                      v.location ||
+                      [v.sector, v.shelf].filter(Boolean).join(' / ') ||
+                      product.location ||
+                      '';
 
                     return (
                       <tr 
@@ -482,10 +501,26 @@ const StockListViewComponent: React.FC<StockListViewProps> = ({
                           {v.sku && <div>SKU: {v.sku}</div>}
                           {v.barcode && <div>EAN: {v.barcode}</div>}
                         </td>
-                        <td className="py-1.5 px-3 text-[11px] text-slate-500">-</td>
-                        <td className="py-1.5 px-3 text-[11px] text-slate-400">-</td>
-                        <td className="py-1.5 px-3 text-[11px] text-slate-600 dark:text-slate-400">
-                          {v.location ? `Local: ${v.location}` : '-'}
+                        <td className="py-1.5 px-3 text-[11px] text-slate-600 dark:text-slate-300">
+                          {variantBrand ? (
+                            <span className="inline-block px-2 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold text-[10px] uppercase">
+                              {variantBrand}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">-</span>
+                          )}
+                        </td>
+                        <td className="py-1.5 px-3 text-[11px] text-slate-600 dark:text-slate-300">
+                          {variantApplication || <span className="text-slate-400 italic">Não informada</span>}
+                        </td>
+                        <td className="py-1.5 px-3 text-[11px] text-slate-600 dark:text-slate-300">
+                          {variantLocation ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 font-bold text-[10px]">
+                              {variantLocation}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">Sem local</span>
+                          )}
                         </td>
                         <td className="py-1.5 px-4 text-right font-mono font-bold text-slate-800 dark:text-slate-200">
                           {formatBRL(Number(v.sale_price) || Number(product.sale_price))}
