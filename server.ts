@@ -1627,18 +1627,25 @@ async function startServer() {
   };
 
   // Garantir Usuário Administrador no Banco com Integridade e Segurança
+  // Em bancos já existentes (totalUsers > 0), nenhuma senha é alterada.
+  // Em bancos novos/vazios, exige ADMIN_INITIAL_PASSWORD com no mínimo 12 caracteres (sem senha padrão).
   try {
     const totalUsers = (db.prepare("SELECT COUNT(*) as count FROM users").get() as any)?.count || 0;
     const activeAdmins = (db.prepare("SELECT COUNT(*) as count FROM users WHERE role = 'ADMIN' AND active = 1").get() as any)?.count || 0;
 
     if (totalUsers === 0) {
-      // Se a base estiver limpa/nova, inicializa a conta administradora de bootstrap
-      const hashedPassword = bcrypt.hashSync("admin123", 10);
+      const initialPassword = String(process.env.ADMIN_INITIAL_PASSWORD || "").trim();
+      if (initialPassword.length < 12) {
+        throw new Error(
+          "Inicialização bloqueada por segurança: defina a variável de ambiente ADMIN_INITIAL_PASSWORD com no mínimo 12 caracteres para criar o administrador inicial."
+        );
+      }
+      const hashedPassword = bcrypt.hashSync(initialPassword, 12);
       db.prepare(`
         INSERT INTO users (id, name, username, password, role, active, session_version)
         VALUES (1, 'Administrador Geral', 'admin', ?, 'ADMIN', 1, 1)
       `).run(hashedPassword);
-      console.log("[AUTH] Administrador inicial bootstrap criado: admin / admin123 (Role: ADMIN)");
+      console.log("[AUTH] Administrador inicial (admin) criado com segurança via ADMIN_INITIAL_PASSWORD. Remova a variável após o primeiro acesso.");
     } else if (activeAdmins === 0) {
       // Preserva integridade: se não há administradores ativos, assegura o primeiro usuário como ADMIN sem tocar em sua senha
       const firstUser = db.prepare("SELECT id, username FROM users ORDER BY id ASC LIMIT 1").get() as any;
@@ -1649,6 +1656,7 @@ async function startServer() {
     }
   } catch (e) {
     console.error("[AUTH] Erro ao assegurar integridade do administrador:", e);
+    throw e;
   }
 
   // Middleware de Autenticação Estrita JWT (SEM BYPASS ANÔNIMO)
@@ -7570,12 +7578,18 @@ Não execute ações sozinho. Apenas sugira próximos passos.`;
     });
   });
 
-  // Seed data if empty
+  // Seed inicial seguro: exige ADMIN_INITIAL_PASSWORD caso nenhum usuário exista
   const userCount = db.prepare("SELECT COUNT(*) as count FROM users").get() as any;
   if (userCount.count === 0) {
-    const hashedPassword = bcrypt.hashSync("admin123", 10);
-    const adminId = db.prepare("INSERT INTO users (username, password) VALUES (?, ?)").run("admin", hashedPassword).lastInsertRowid;
-    console.log("Admin user created: admin / admin123");
+    const initialPassword = String(process.env.ADMIN_INITIAL_PASSWORD || "").trim();
+    if (initialPassword.length < 12) {
+      throw new Error(
+        "Inicialização bloqueada por segurança: defina ADMIN_INITIAL_PASSWORD com no mínimo 12 caracteres."
+      );
+    }
+    const hashedPassword = bcrypt.hashSync(initialPassword, 12);
+    db.prepare("INSERT INTO users (username, password, role, active, session_version) VALUES (?, ?, 'ADMIN', 1, 1)").run("admin", hashedPassword);
+    console.log("[AUTH] Administrador inicial criado via ADMIN_INITIAL_PASSWORD.");
   }
 
   // Vite middleware for development
