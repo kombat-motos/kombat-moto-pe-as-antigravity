@@ -21,24 +21,182 @@ export interface DuplicateCandidate {
 }
 
 export interface SmartCadastroStructuredFields {
-  description?: string;
-  brand?: string;
-  category?: string;
-  unit?: string;
-  application?: string;
-  barcode?: string;
-  alt_code?: string;
-  reference?: string;
-  color?: string;
-  model?: string;
-  size?: string;
-  version?: string;
-  year?: string;
-  ncm?: string;
-  cest?: string;
+  description?: string | null;
+  brand?: string | null;
+  manufacturer?: string | null;
+  importer?: string | null;
+  category?: string | null;
+  unit?: string | null;
+  application?: string | null;
+  barcode?: string | null;
+  alt_code?: string | null;
+  reference?: string | null;
+  color?: string | null;
+  model?: string | null;
+  size?: string | null;
+  version?: string | null;
+  year?: string | null;
+  year_start?: string | null;
+  year_end?: string | null;
+  country_of_origin?: string | null;
+  ncm?: string | null;
+  cest?: string | null;
   quantity?: number | null;
-  confidence_notes?: string;
+  raw_label_text?: string | null;
+  reading_quality_notes?: string | null;
+  confidence_notes?: string | null;
 }
+
+const SMART_CADASTRO_PROMPT_VERSION = 'v2.1-structured-2026-12';
+
+const UNIT_NORMALIZATION_MAP: Record<string, string> = {
+  UN: 'UN',
+  UND: 'UN',
+  UNID: 'UN',
+  UNIDADE: 'UN',
+  UNIDADES: 'UN',
+  PC: 'UN',
+  PCA: 'UN',
+  PECA: 'UN',
+  PECAS: 'UN',
+  PAR: 'PAR',
+  PARES: 'PAR',
+  JG: 'JG',
+  JOGO: 'JG',
+  JOGOS: 'JG',
+  KIT: 'KIT',
+  KITS: 'KIT',
+  CJ: 'KIT',
+  CONJUNTO: 'KIT',
+  CX: 'CX',
+  CAIXA: 'CX',
+  L: 'L',
+  LT: 'L',
+  LITRO: 'L',
+  LITROS: 'L',
+  ML: 'ML',
+};
+
+function calcularDigitoVerificadorGS1(digitosSemDv: string): number {
+  let soma = 0;
+  for (let i = digitosSemDv.length - 1, pos = 0; i >= 0; i--, pos++) {
+    const d = Number(digitosSemDv[i]);
+    soma += pos % 2 === 0 ? d * 3 : d;
+  }
+  return (10 - (soma % 10)) % 10;
+}
+
+export function validateBackendBarcode(raw: string): {
+  valid: boolean;
+  clean: string;
+  format: 'EAN-13' | 'EAN-8' | 'UPC-A' | 'OTHER' | 'INVALID';
+  reason?: string;
+} {
+  const clean = String(raw || '').replace(/[\s-]/g, '').trim();
+  if (!clean) return { valid: false, clean: '', format: 'INVALID', reason: 'Código vazio.' };
+  if (/^\d+$/.test(clean)) {
+    if (clean.length === 13) {
+      const ok = calcularDigitoVerificadorGS1(clean.slice(0, 12)) === Number(clean[12]);
+      return ok
+        ? { valid: true, clean, format: 'EAN-13' }
+        : { valid: false, clean, format: 'INVALID', reason: `EAN-13 "${clean}" com dígito verificador inválido.` };
+    }
+    if (clean.length === 8) {
+      const ok = calcularDigitoVerificadorGS1(clean.slice(0, 7)) === Number(clean[7]);
+      return ok
+        ? { valid: true, clean, format: 'EAN-8' }
+        : { valid: false, clean, format: 'INVALID', reason: `EAN-8 "${clean}" com dígito verificador inválido.` };
+    }
+    if (clean.length === 12) {
+      const ok = calcularDigitoVerificadorGS1(clean.slice(0, 11)) === Number(clean[11]);
+      return ok
+        ? { valid: true, clean, format: 'UPC-A' }
+        : { valid: false, clean, format: 'INVALID', reason: `UPC-A "${clean}" com dígito verificador inválido.` };
+    }
+  }
+  if (clean.length >= 4 && clean.length <= 48) {
+    return { valid: true, clean, format: 'OTHER' };
+  }
+  return { valid: false, clean, format: 'INVALID', reason: 'Formato de código de barras inválido.' };
+}
+
+function cleanNullableString(val: unknown): string | null {
+  if (typeof val === 'number' && Number.isFinite(val)) return String(val);
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  if (!trimmed || /^(null|undefined|n\/a|na|desconhecido|não identificado|nao identificado|-)$/i.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+function normalizeUnitCode(val: unknown): string | null {
+  const s = cleanNullableString(val);
+  if (!s) return null;
+  const key = s
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/[^A-Z]/g, '');
+  return UNIT_NORMALIZATION_MAP[key] || s.toUpperCase().slice(0, 8);
+}
+
+const LABEL_JSON_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: [
+    'description',
+    'brand',
+    'manufacturer',
+    'importer',
+    'alt_code',
+    'reference',
+    'barcode',
+    'model',
+    'application',
+    'year_start',
+    'year_end',
+    'year',
+    'quantity',
+    'unit',
+    'category',
+    'country_of_origin',
+    'color',
+    'size',
+    'version',
+    'ncm',
+    'cest',
+    'raw_label_text',
+    'reading_quality_notes',
+    'confidence_notes',
+  ],
+  properties: {
+    description: { type: ['string', 'null'] },
+    brand: { type: ['string', 'null'] },
+    manufacturer: { type: ['string', 'null'] },
+    importer: { type: ['string', 'null'] },
+    alt_code: { type: ['string', 'null'] },
+    reference: { type: ['string', 'null'] },
+    barcode: { type: ['string', 'null'] },
+    model: { type: ['string', 'null'] },
+    application: { type: ['string', 'null'] },
+    year_start: { type: ['string', 'null'] },
+    year_end: { type: ['string', 'null'] },
+    year: { type: ['string', 'null'] },
+    quantity: { type: ['number', 'null'] },
+    unit: { type: ['string', 'null'] },
+    category: { type: ['string', 'null'] },
+    country_of_origin: { type: ['string', 'null'] },
+    color: { type: ['string', 'null'] },
+    size: { type: ['string', 'null'] },
+    version: { type: ['string', 'null'] },
+    ncm: { type: ['string', 'null'] },
+    cest: { type: ['string', 'null'] },
+    raw_label_text: { type: ['string', 'null'] },
+    reading_quality_notes: { type: ['string', 'null'] },
+    confidence_notes: { type: ['string', 'null'] },
+  },
+} as const;
 
 function normalizeText(val: string): string {
   return String(val || '')
@@ -281,17 +439,22 @@ export class SmartCadastroService {
     }
   ) {
     const ocrText = String(payload.ocr_text || '').trim();
-    const barcode = String(payload.barcode || '').trim();
+    const rawBarcode = String(payload.barcode || '').trim();
+    const readerBarcodeCheck = rawBarcode ? validateBackendBarcode(rawBarcode) : null;
+    const barcode = readerBarcodeCheck?.valid ? readerBarcodeCheck.clean : '';
     const imageBase64 = payload.use_vision ? String(payload.image_base64 || '').trim() : '';
 
     if (!ocrText && !imageBase64) {
       throw new Error('Envie o texto extraído pelo OCR ou uma imagem recortada da etiqueta.');
     }
 
-    // 1. Cache por hash para evitar chamadas duplicadas
+    // 1. Cache versionado por prompt + hash integral da imagem para nunca reaproveitar resultados do prompt antigo
+    const imageFingerprint = imageBase64
+      ? crypto.createHash('sha256').update(imageBase64).digest('hex')
+      : '';
     const hash = crypto
       .createHash('sha256')
-      .update(`${barcode}|${ocrText}|${imageBase64 ? imageBase64.slice(0, 2000) : ''}`)
+      .update(`${SMART_CADASTRO_PROMPT_VERSION}|${barcode}|${ocrText}|${imageFingerprint}`)
       .digest('hex');
 
     const cached = this.db.prepare(
@@ -315,11 +478,13 @@ export class SmartCadastroService {
         fields: JSON.parse(cached.response_json) as SmartCadastroStructuredFields,
         cache_hit: true,
         model: cached.model,
+        prompt_version: SMART_CADASTRO_PROMPT_VERSION,
+        used_ocr: Boolean(ocrText),
         usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0, estimated_cost_usd: 0, estimated_cost_brl: 0 }
       };
     }
 
-    // 2. Validar orçamento financeiro da IA
+    // 2. Validar orçamento financeiro da IA (preserva 100% os limites configurados)
     const budget = this.getOzzyBudgetStatus(userId);
     if (budget.blockedReason) {
       throw new Error(budget.blockedReason);
@@ -336,24 +501,29 @@ export class SmartCadastroService {
     const client = new OpenAI({ apiKey });
 
     const systemPrompt = [
-      'Você é o motor estruturado do KOMBAT SMART CADASTRO (loja de moto peças).',
-      'Extraia APENAS informações explicitamente presentes no texto OCR ou na imagem da etiqueta.',
-      'NUNCA invente campos, preços, NCM, marcas ou códigos que não estejam visíveis.',
-      'Retorne SOMENTE um objeto JSON válido com as chaves opcionais:',
-      '{"description":"","brand":"","category":"","unit":"","application":"","barcode":"","alt_code":"","reference":"","color":"","model":"","size":"","version":"","year":"","ncm":"","cest":"","quantity":null,"confidence_notes":""}',
-      'Deixe string vazia "" para qualquer campo não encontrado.'
+      'Você é o motor estruturado do KOMBAT SMART CADASTRO, especialista em etiquetas de moto peças no Brasil.',
+      'Extraia APENAS informações explicitamente presentes na fotografia da etiqueta e/ou no texto OCR.',
+      'REGRAS OBRIGATÓRIAS:',
+      '1. Retorne null para qualquer campo que não esteja claramente legível ou presente.',
+      '2. NUNCA invente nomes, marcas, fabricantes, importadores, códigos, EAN, aplicações, anos, NCM, CEST ou preços.',
+      '3. NUNCA inclua observações técnicas da análise ou qualidade da foto em description; use apenas reading_quality_notes.',
+      '4. Separe claramente: brand (marca comercial), manufacturer (fabricante/indústria), importer (importador/distribuidor), alt_code (código do fabricante) e reference (referência/código interno da etiqueta).',
+      '5. Interprete abreviações reais de moto peças quando presentes na etiqueta (ex.: DIANT. = Dianteira, TRAS. = Traseira, ESQ. = Esquerda, DIR. = Direita, SUP. = Superior, INF. = Inferior, CG/TITAN/FAN/START/BROS/NXR/BIZ/POP/XRE/CB/TWISTER/FAZER/YBR/FACTOR/LANDER/CROSSER/PCX/NMAX), mantendo fidelidade absoluta ao que está escrito.',
+      '6. Separe ano inicial em year_start (4 dígitos) e ano final em year_end (4 dígitos), preenchendo year com a faixa (ex.: "2016-2024") apenas quando o ano constar na etiqueta.',
+      '7. Padronize unit como UN, PAR, JG, KIT, L, ML ou CX somente quando identificável; em quantity informe apenas a quantidade contida na embalagem (nunca estoque).',
+      '8. Em raw_label_text transcreva fielmente o texto visível na etiqueta.',
     ].join('\n');
 
     const userContent: any[] = [];
     if (ocrText) {
       userContent.push({
         type: 'input_text',
-        text: `Código de barras lido (se houver): ${barcode || 'nenhum'}\nTexto OCR da etiqueta:\n${ocrText.slice(0, 2500)}`
+        text: `Código de barras confirmado pelo leitor (prioritário, não alterar): ${barcode || 'nenhum'}\nTexto OCR extraído da etiqueta:\n${ocrText.slice(0, 2500)}\nAnalise o texto OCR em conjunto com a imagem (se enviada) e preencha o JSON estruturado.`
       });
     } else {
       userContent.push({
         type: 'input_text',
-        text: `Código de barras lido (se houver): ${barcode || 'nenhum'}\nExtraia os dados da etiqueta na imagem.`
+        text: `Código de barras confirmado pelo leitor (prioritário, não alterar): ${barcode || 'nenhum'}\nLeia a imagem da etiqueta, transcreva o texto visível em raw_label_text e preencha apenas os campos claramente identificados.`
       });
     }
 
@@ -364,13 +534,33 @@ export class SmartCadastroService {
       });
     }
 
-    const response: any = await client.responses.create({
-      model: budget.model,
-      instructions: systemPrompt,
-      input: [{ role: 'user', content: userContent }],
-      max_output_tokens: 350,
-      temperature: 0.1
-    });
+    let response: any;
+    try {
+      response = await client.responses.create({
+        model: budget.model,
+        instructions: systemPrompt,
+        input: [{ role: 'user', content: userContent }],
+        text: {
+          format: {
+            type: 'json_schema',
+            name: 'smart_cadastro_etiqueta_v2',
+            strict: true,
+            schema: LABEL_JSON_SCHEMA as any,
+          },
+        },
+        max_output_tokens: 600,
+        temperature: 0,
+      });
+    } catch {
+      // Fallback seguro caso o modelo selecionado não suporte json_schema estrito
+      response = await client.responses.create({
+        model: budget.model,
+        instructions: systemPrompt + '\nRetorne SOMENTE um objeto JSON válido.',
+        input: [{ role: 'user', content: userContent }],
+        max_output_tokens: 600,
+        temperature: 0,
+      });
+    }
 
     const rawText = String(response?.output_text || '').trim();
     const jsonMatch = rawText.match(/\{[\s\S]*\}/);
@@ -378,7 +568,69 @@ export class SmartCadastroService {
       throw new Error('A IA não retornou um JSON estruturado válido.');
     }
 
-    const parsed = JSON.parse(jsonMatch[0]) as SmartCadastroStructuredFields;
+    const rawParsed = JSON.parse(jsonMatch[0]) as SmartCadastroStructuredFields;
+
+    // 3. Sanitização, validação matemática de EAN e preservação absoluta do código do leitor
+    const qualityNotes: string[] = [];
+    const baseQualityNote = cleanNullableString(rawParsed.reading_quality_notes) || cleanNullableString(rawParsed.confidence_notes);
+    if (baseQualityNote) qualityNotes.push(baseQualityNote);
+
+    const aiBarcodeRaw = cleanNullableString(rawParsed.barcode);
+    let finalBarcode: string | null = null;
+    if (barcode) {
+      finalBarcode = barcode;
+      if (aiBarcodeRaw && aiBarcodeRaw.replace(/[\s-]/g, '') !== barcode) {
+        qualityNotes.push(`Divergência de EAN: leitor confirmou ${barcode}, IA leu ${aiBarcodeRaw} (código do leitor preservado).`);
+      }
+    } else if (aiBarcodeRaw) {
+      const aiCheck = validateBackendBarcode(aiBarcodeRaw);
+      if (aiCheck.valid) {
+        finalBarcode = aiCheck.clean;
+      } else {
+        qualityNotes.push(aiCheck.reason || `Código ${aiBarcodeRaw} descartado por ser inválido.`);
+      }
+    }
+
+    const yearStart = cleanNullableString(rawParsed.year_start);
+    const yearEnd = cleanNullableString(rawParsed.year_end);
+    const yearCombined =
+      cleanNullableString(rawParsed.year) ||
+      (yearStart && yearEnd && yearStart !== yearEnd ? `${yearStart}-${yearEnd}` : yearStart || yearEnd);
+
+    const qtyNum =
+      rawParsed.quantity !== null && rawParsed.quantity !== undefined && Number.isFinite(Number(rawParsed.quantity)) && Number(rawParsed.quantity) > 0
+        ? Number(rawParsed.quantity)
+        : null;
+
+    const finalQualityText = qualityNotes.length > 0 ? qualityNotes.join(' | ') : null;
+
+    const parsed: SmartCadastroStructuredFields = {
+      description: cleanNullableString(rawParsed.description),
+      brand: cleanNullableString(rawParsed.brand),
+      manufacturer: cleanNullableString(rawParsed.manufacturer),
+      importer: cleanNullableString(rawParsed.importer),
+      alt_code: cleanNullableString(rawParsed.alt_code),
+      reference: cleanNullableString(rawParsed.reference),
+      barcode: finalBarcode,
+      model: cleanNullableString(rawParsed.model),
+      application: cleanNullableString(rawParsed.application),
+      year_start: yearStart,
+      year_end: yearEnd,
+      year: yearCombined,
+      quantity: qtyNum,
+      unit: normalizeUnitCode(rawParsed.unit),
+      category: cleanNullableString(rawParsed.category),
+      country_of_origin: cleanNullableString(rawParsed.country_of_origin),
+      color: cleanNullableString(rawParsed.color),
+      size: cleanNullableString(rawParsed.size),
+      version: cleanNullableString(rawParsed.version),
+      ncm: cleanNullableString(rawParsed.ncm),
+      cest: cleanNullableString(rawParsed.cest),
+      raw_label_text: cleanNullableString(rawParsed.raw_label_text),
+      reading_quality_notes: finalQualityText,
+      confidence_notes: finalQualityText,
+    };
+
     const inputTokens = Number(response?.usage?.input_tokens || 0);
     const outputTokens = Number(response?.usage?.output_tokens || 0);
     const totalTokens = inputTokens + outputTokens;
@@ -386,7 +638,7 @@ export class SmartCadastroService {
     const costUsd = costInfo.costUsd;
     const costBrl = costInfo.costBrl;
 
-    // Salva em cache
+    // Salva em cache versionado
     this.db.prepare(`
       INSERT OR REPLACE INTO smart_cadastro_cache (user_id, request_hash, response_json, model)
       VALUES (?, ?, ?, ?)
@@ -419,6 +671,8 @@ export class SmartCadastroService {
       fields: parsed,
       cache_hit: false,
       model: budget.model,
+      prompt_version: SMART_CADASTRO_PROMPT_VERSION,
+      used_ocr: Boolean(ocrText),
       usage: {
         input_tokens: inputTokens,
         output_tokens: outputTokens,
