@@ -3535,12 +3535,15 @@ async function startServer() {
           insertItem.run(id, safeProdId, item.description, safeQty, safePrice, item.type || 'Peça', safeVariantId, variantDesc);
 
           if (safeProdId && (item.type === 'Peça' || !item.type)) {
-            // Se possui variação específica
             if (safeVariantId) {
+              // Baixa exclusivamente na variação vendida e recalcula o estoque agregado do agrupador pela soma exata
               updateVariantStock.run(safeQty, safeVariantId);
+              const sumRow = db.prepare("SELECT COALESCE(SUM(stock), 0) as total FROM product_variants WHERE product_id = ?").get(safeProdId) as any;
+              db.prepare("UPDATE products SET stock = ? WHERE id = ?").run(Number(sumRow?.total || 0), safeProdId);
+            } else {
+              // Produto simples (sem variação): baixa direta no produto
+              updateStock.run(safeQty, safeProdId);
             }
-            // Atualiza o estoque geral do produto pai
-            updateStock.run(safeQty, safeProdId);
 
             // Registra movimento de auditoria de estoque
             try {

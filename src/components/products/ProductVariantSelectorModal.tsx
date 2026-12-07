@@ -65,37 +65,11 @@ export const ProductVariantSelectorModal: React.FC<ProductVariantSelectorModalPr
   const [searchTerm, setSearchTerm] = useState<string>('');
   const lastOpenedKeyRef = React.useRef<string>('');
 
-  // Inclui o Produto Principal como opção selecionável quando ele possui SKU/EAN próprio distinto das variações
+  // Regra de Estoque Independente: produto principal agrupador NÃO possui estoque próprio nem é vendável isoladamente.
+  // Apenas as variações comercializáveis (com SKU, EAN e estoque independentes) são listadas para venda.
   const allSelectableOptions = useMemo(() => {
-    const list: ProductVariantItem[] = [...(variants || [])];
-    if (product) {
-      const parentSku = String(product.sku || '').trim();
-      const parentEan = String(product.barcode || '').trim();
-      const sameAsAnyVariant = list.some(
-        v =>
-          (parentSku && String(v.sku || '').trim().toLowerCase() === parentSku.toLowerCase()) ||
-          (parentEan && String(v.barcode || '').trim() === parentEan)
-      );
-      if (!sameAsAnyVariant && (parentSku || parentEan)) {
-        list.unshift({
-          id: -1, // Marcador explícito de Produto Principal
-          product_id: Number(product.id),
-          sku: parentSku,
-          barcode: parentEan,
-          purchase_price: Number(product.purchase_price) || 0,
-          sale_price: Number(product.sale_price) || 0,
-          sale_price_credit: Number(product.sale_price_credit) || 0,
-          sale_price_wholesale: Number(product.sale_price_wholesale) || 0,
-          stock: Math.max(1, Number(product.stock) || 0),
-          location: product.location || '',
-          image_url: product.image_url || '',
-          status: 'Ativo',
-          attribute_combination: { Variacao: `${product.description} (Produto Principal)` }
-        });
-      }
-    }
-    return list;
-  }, [variants, product]);
+    return [...(variants || [])];
+  }, [variants]);
 
   // Reinicia estados apenas ao abrir com um novo produto (nunca reseta durante seleção manual!)
   React.useEffect(() => {
