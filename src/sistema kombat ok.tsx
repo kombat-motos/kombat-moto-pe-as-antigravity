@@ -2415,37 +2415,46 @@ export default function App() {
   };
 
   const handleSelectPdvVariant = (selected: any) => {
-    if (!productForVariantSelection) return;
-
     const variant = selected.variant || selected;
-    const qty = selected.quantity || 1;
-    const effectivePrice = selected.price !== undefined ? selected.price : (Number(variant.sale_price) || Number(productForVariantSelection.sale_price));
-    const fullDesc = selected.fullDescription || `${productForVariantSelection.description} (${selected.variantDescription || variant.sku})`;
-    const varDesc = selected.variantDescription || '';
+    const parentId = productForVariantSelection?.id ?? variant?.product_id;
+    if (!parentId || !variant) return;
 
-    const existing = pdvForm.items.find(i => i.variant_id === variant.id);
-    if (existing) {
-      setPdvForm({
-        ...pdvForm,
-        items: pdvForm.items.map(i => i.variant_id === variant.id ? { ...i, quantity: i.quantity + qty } : i)
-      });
-    } else {
-      setPdvForm({
-        ...pdvForm,
+    const qty = Math.max(1, Number(selected.quantity) || 1);
+    const effectivePrice =
+      selected.price !== undefined
+        ? Number(selected.price)
+        : Number(variant.sale_price) || Number(productForVariantSelection?.sale_price) || 0;
+    const varDesc = selected.variantDescription || variant.sku || 'Variação';
+    const fullDesc = selected.fullDescription || varDesc;
+
+    setPdvForm(prev => {
+      const existing = prev.items.find(i => String(i.variant_id) === String(variant.id));
+      if (existing) {
+        return {
+          ...prev,
+          items: prev.items.map(i =>
+            String(i.variant_id) === String(variant.id) ? { ...i, quantity: i.quantity + qty } : i
+          )
+        };
+      }
+      return {
+        ...prev,
         items: [
-          ...pdvForm.items,
+          ...prev.items,
           {
-            product_id: productForVariantSelection.id,
+            product_id: parentId,
             variant_id: variant.id,
             variant_description: varDesc,
-            sku: selected.sku || variant.sku || productForVariantSelection.sku || '',
+            sku: selected.sku || variant.sku || '',
+            barcode: selected.barcode || variant.barcode || '',
             description: fullDesc,
             quantity: qty,
             price: effectivePrice
           }
         ]
-      });
-    }
+      };
+    });
+
     setPdvSearchProduct('');
     setProductForVariantSelection(null);
     setIsVariantSelectorOpen(false);
