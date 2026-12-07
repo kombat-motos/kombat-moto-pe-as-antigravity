@@ -57,33 +57,78 @@ export function generateInternalVariantBarcode(productId: number | string, varia
 
 /**
  * Converte uma variação de produto em item pronto para o módulo de etiquetas.
- * REGRA: usa o código de barras próprio da variação, NUNCA substitui pelo barcode do produto principal.
+ * REGRAS:
+ * - Usa exclusivamente o nome comercial individual da variação (sem concatenar o nome do produto principal).
+ * - Nunca imprime rótulos técnicos internos (Variacao:, Marca:, Modelo:, attribute_combination).
+ * - Usa o código de barras e SKU próprios da variação, NUNCA herdando barcode/SKU do produto principal.
+ * - Não herda aplicação incompatível do produto principal quando a variação possui nome próprio.
  */
 export function buildVariantLabelItem(product: any, variant: any): LabelPrintableItem {
   const attrs = parseVariantAttrs(variant.attribute_combination);
   const attrsLabel = formatVariantAttrsLabel(attrs);
-  const brand = attrs.MARCA || attrs.Marca || attrs.marca || variant.brand || product.brand || '';
-  const application =
+
+  const rawVariantName = String(
+    attrs.Variacao ||
+    attrs.variacao ||
+    attrs.VARIAÇÃO ||
+    attrs['Variação'] ||
+    attrs.Nome ||
+    attrs.nome ||
+    variant.name ||
+    variant.description ||
+    ''
+  ).trim();
+
+  const color = String(attrs.Cor || attrs.cor || attrs.COR || '').trim();
+  const size = String(attrs.Medida || attrs.medida || attrs.Tamanho || attrs.tamanho || '').trim();
+  const side = String(attrs.Lado || attrs.lado || '').trim();
+
+  const brand = String(
+    attrs.MARCA || attrs.Marca || attrs.marca || variant.brand || ''
+  ).trim();
+
+  const ownApplication = String(
     attrs['APLICAÇÃO'] ||
     attrs['Aplicação'] ||
     attrs.aplicacao ||
     attrs.MODELO ||
     attrs.Modelo ||
+    attrs.modelo ||
     variant.application ||
-    product.application ||
-    '';
-  const location =
+    ''
+  ).trim();
+
+  // Só herda aplicação do pai se a variação NÃO tiver nome comercial próprio (ex.: variação apenas de cor/tamanho)
+  const application = ownApplication || (!rawVariantName ? String(product.application || '').trim() : '');
+
+  const location = String(
     variant.location ||
     [variant.sector, variant.shelf].filter(Boolean).join(' / ') ||
-    product.location ||
-    '';
+    ''
+  ).trim();
 
-  const fullDesc = attrsLabel ? `${product.description} — ${attrsLabel}` : `${product.description} (${variant.sku || 'Variação'})`;
+  // Composição limpa da descrição comercial da variação (sem prefixos técnicos e sem concatenar o pai!)
+  let cleanDesc = rawVariantName;
+  if (cleanDesc) {
+    // Complementa com cor/medida/lado apenas se ainda não constarem no nome comercial da variação
+    const upperDesc = cleanDesc.toUpperCase();
+    for (const extra of [color, size, side]) {
+      if (extra && !upperDesc.includes(extra.toUpperCase())) {
+        cleanDesc = `${cleanDesc} ${extra}`.trim();
+      }
+    }
+  } else {
+    // Sem nome comercial explícito: usa atributos limpos (sem rótulos técnicos)
+    const cleanValues = [color, size, side].filter(Boolean);
+    cleanDesc = cleanValues.length > 0
+      ? cleanValues.join(' ')
+      : String(variant.sku || 'VARIAÇÃO SEM NOME');
+  }
 
   return {
     id: `var-${product.id}-${variant.id}`,
-    description: fullDesc,
-    sku: variant.sku || '',
+    description: cleanDesc,
+    sku: String(variant.sku || '').trim(),
     // NUNCA herda product.barcode!
     barcode: String(variant.barcode || '').trim(),
     brand,
@@ -97,8 +142,8 @@ export function buildVariantLabelItem(product: any, variant: any): LabelPrintabl
     variant_id: variant.id,
     parent_product_id: product.id,
     parent_description: product.description,
-    variant_label: attrsLabel || variant.sku || 'Variação',
-    search_text: `${product.description} ${attrsLabel} ${variant.sku || ''} ${variant.barcode || ''} ${brand} ${application} ${location}`.toLowerCase()
+    variant_label: cleanDesc,
+    search_text: `${cleanDesc} ${product.description || ''} ${attrsLabel} ${variant.sku || ''} ${variant.barcode || ''} ${brand} ${application} ${location}`.toLowerCase()
   };
 }
 
