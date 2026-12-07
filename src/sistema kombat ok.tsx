@@ -2417,6 +2417,7 @@ export default function App() {
   const handleSelectPdvVariant = (selected: any) => {
     const variant = selected.variant || selected;
     const parentId = productForVariantSelection?.id ?? variant?.product_id;
+    console.log('[PDV_VARIANT_DEBUG] handleSelectPdvVariant', { parentId, variantId: variant?.id, sku: selected?.sku || variant?.sku });
     if (!parentId || !variant) return;
 
     const qty = Math.max(1, Number(selected.quantity) || 1);

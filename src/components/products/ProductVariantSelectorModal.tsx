@@ -149,7 +149,18 @@ export const ProductVariantSelectorModal: React.FC<ProductVariantSelectorModalPr
   const totalPrice = effectivePrice * quantity;
   const isSelectedOutOfStock = !selectedVariant || (Number(selectedVariant.stock) || 0) <= 0;
 
-  const handleConfirm = () => {
+  const handleConfirm = (e?: React.MouseEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    console.log('[PDV_VARIANT_DEBUG] handleConfirm acionado', {
+      selectedVariantId,
+      foundVariantId: selectedVariant?.id,
+      sku: selectedVariant?.sku,
+      stock: selectedVariant?.stock,
+      quantity
+    });
     if (!selectedVariant) {
       alert('Selecione uma variação antes de adicionar.');
       return;
@@ -191,7 +202,7 @@ export const ProductVariantSelectorModal: React.FC<ProductVariantSelectorModalPr
   const unitLabel = product.unit ? product.unit.toUpperCase() : 'UN';
 
   return (
-    <div className="fixed inset-0 z-[350] flex items-center justify-center bg-black/85 backdrop-blur-md p-3 sm:p-5">
+    <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/85 backdrop-blur-md p-3 sm:p-5">
       <div className="relative w-full max-w-4xl bg-[#0B111E] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh] animate-in fade-in zoom-in-95 duration-200">
         
         {/* CABEÇALHO DO MODAL */}
@@ -292,9 +303,9 @@ export const ProductVariantSelectorModal: React.FC<ProductVariantSelectorModalPr
             </div>
           ) : (
             processedVariants.map((v) => {
-              const isSelected = selectedVariantId === v.id;
+              const isSelected = String(selectedVariantId) === String(v.id);
               const price = getEffectivePrice(v);
-              const isOutOfStock = (v.stock || 0) <= 0;
+              const isOutOfStock = (Number(v.stock) || 0) <= 0;
               const isInactive = v.status === 'Inativo';
               const isBlocked = isOutOfStock || isInactive;
               const label = getVariantLabel(v);
@@ -302,9 +313,18 @@ export const ProductVariantSelectorModal: React.FC<ProductVariantSelectorModalPr
               return (
                 <div
                   key={v.id}
-                  onClick={() => {
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!isBlocked) {
+                      console.log('[PDV_VARIANT_DEBUG] variação clicada', { id: v.id, sku: v.sku });
+                      setSelectedVariantId(v.id);
+                    }
+                  }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
                     if (!isBlocked) {
                       setSelectedVariantId(v.id);
+                      setTimeout(() => handleConfirm(), 0);
                     }
                   }}
                   className={`p-3.5 rounded-xl border transition-all flex items-center justify-between gap-3 ${
