@@ -59,12 +59,14 @@ interface LabelAssistantModalProps {
   batchItems?: LabelPrintableItem[];
 }
 
+const EMPTY_BATCH_ITEMS: LabelPrintableItem[] = [];
+
 export default function LabelAssistantModal({
   isOpen,
   onClose,
   product: initialProduct,
   products = [],
-  batchItems = []
+  batchItems = EMPTY_BATCH_ITEMS
 }: LabelAssistantModalProps) {
   // Modelos disponíveis (padrão Kombat + personalizados)
   const [models, setModels] = useState<LabelModel[]>(KOMBAT_LABEL_MODELS);
@@ -87,17 +89,40 @@ export default function LabelAssistantModal({
     return printableCatalog.filter(item => (item.search_text || '').includes(q));
   }, [printableCatalog, productSearch]);
 
+  const lastInitKeyRef = useRef<string>('');
+
   useEffect(() => {
-    if (isOpen && batchItems && batchItems.length > 0) {
+    if (!isOpen) {
+      lastInitKeyRef.current = '';
+      return;
+    }
+    const initKey =
+      batchItems.length > 0
+        ? `batch:${batchItems.map(b => b.id).join(',')}`
+        : initialProduct
+          ? `prod:${initialProduct.is_variant ? initialProduct.id : `prod-${initialProduct.id}`}`
+          : 'empty';
+
+    if (lastInitKeyRef.current === initKey) return;
+    lastInitKeyRef.current = initKey;
+
+    if (batchItems.length > 0) {
       setBatchQueue(batchItems);
       setBatchIndex(0);
       setSelectedProduct(batchItems[0]);
       setQuantity(Math.max(1, Number(batchItems[0].stock || 1)));
-    } else if (isOpen && initialProduct) {
+    } else if (initialProduct) {
       setBatchQueue([]);
-      setSelectedProduct(initialProduct);
+      const canonicalId = initialProduct.is_variant
+        ? String(initialProduct.id)
+        : `prod-${initialProduct.id}`;
+      const matchInCatalog = printableCatalog.find(item => String(item.id) === canonicalId);
+      setSelectedProduct(matchInCatalog || { ...initialProduct, id: canonicalId });
+    } else if (printableCatalog.length > 0) {
+      setBatchQueue([]);
+      setSelectedProduct(printableCatalog[0]);
     }
-  }, [isOpen, initialProduct, batchItems]);
+  }, [isOpen, initialProduct, batchItems, printableCatalog]);
 
   // Quantidade de etiquetas desejada
   const [quantity, setQuantity] = useState<number>(1);
@@ -182,14 +207,12 @@ export default function LabelAssistantModal({
     return num.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   };
 
-  // Inicialização e carregamento persistente
+  // Fallback apenas se nenhum item estiver selecionado quando o catálogo carregar
   useEffect(() => {
-    if (initialProduct) {
-      setSelectedProduct(initialProduct);
-    } else if (products.length > 0 && !selectedProduct) {
-      setSelectedProduct(products[0]);
+    if (isOpen && !selectedProduct && printableCatalog.length > 0) {
+      setSelectedProduct(printableCatalog[0]);
     }
-  }, [initialProduct, products]);
+  }, [isOpen, selectedProduct, printableCatalog]);
 
   // Carregar calibrações e estados de folha do localStorage e do backend
   useEffect(() => {

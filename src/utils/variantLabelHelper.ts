@@ -110,7 +110,8 @@ export function flattenProductsAndVariantsForLabels(products: any[]): LabelPrint
   for (const p of products || []) {
     if (!p) continue;
     result.push({
-      id: p.id,
+      id: `prod-${p.id}`,
+      parent_product_id: p.id,
       description: p.description,
       sku: p.sku,
       barcode: p.barcode,
