@@ -1605,6 +1605,47 @@ export const ProductRegistrationModalERP: React.FC<ProductRegistrationModalERPPr
                       >
                         <Plus size={14} /> + Adicionar Nova Variação
                       </button>
+                      {(formData.sku || formData.barcode) && !variants.some(v =>
+                        (formData.sku && String(v.sku || '').toLowerCase() === String(formData.sku).toLowerCase()) ||
+                        (formData.barcode && String(v.barcode || '') === String(formData.barcode))
+                      ) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!window.confirm(`Transformar o produto principal (${formData.sku || formData.description}) em uma variação independente?\n\nSeus dados (SKU, EAN, marca, preços e localização) serão preservados na nova variação sem duplicar o estoque.`)) {
+                              return;
+                            }
+                            const newVar: ProductVariant = {
+                              sku: String(formData.sku || `KMB-${Date.now().toString().slice(-6)}`),
+                              barcode: String(formData.barcode || ''),
+                              original_code: String(formData.alt_code || ''),
+                              alt_code: String(formData.alt_code || ''),
+                              purchase_price: formData.purchase_price || 0,
+                              sale_price: formData.sale_price || 0,
+                              sale_price_credit: formData.sale_price_credit || 0,
+                              sale_price_wholesale: formData.sale_price_wholesale || 0,
+                              stock: 0, // Operador informa a quantidade física real sem duplicar estoque agregado
+                              min_stock: formData.min_stock || 0,
+                              location: formData.location || '',
+                              sector: formData.sector || '',
+                              shelf: formData.shelf || '',
+                              image_url: formData.image_url || '',
+                              status: 'Ativo',
+                              attribute_combination: {
+                                Variacao: String(formData.description || 'Principal').trim(),
+                                ...(formData.brand ? { Marca: String(formData.brand).trim() } : {})
+                              }
+                            };
+                            setVariants(prev => [newVar, ...prev]);
+                            setFormData(prev => ({ ...prev, barcode: '' }));
+                            setHasUnsavedChanges(true);
+                          }}
+                          className="px-3 py-1.5 bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-300 text-xs font-bold rounded-lg flex items-center gap-1.5 transition-all cursor-pointer"
+                          title="Converte o produto principal em uma variação independente preservando SKU, EAN, marca e preços sem duplicar estoque"
+                        >
+                          <Layers size={14} /> Transformar Principal em Variação
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={handleCadastrarProximoProduto}

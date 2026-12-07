@@ -3536,10 +3536,12 @@ async function startServer() {
 
           if (safeProdId && (item.type === 'Peça' || !item.type)) {
             if (safeVariantId) {
-              // Baixa EXCLUSIVAMENTE na variação vendida (não altera o estoque do produto principal!)
+              // Baixa EXCLUSIVAMENTE na variação vendida e sincroniza o estoque total agregado pela soma exata
               updateVariantStock.run(safeQty, safeVariantId);
+              const sumRow = db.prepare("SELECT COALESCE(SUM(stock), 0) as total FROM product_variants WHERE product_id = ?").get(safeProdId) as any;
+              db.prepare("UPDATE products SET stock = ? WHERE id = ?").run(Number(sumRow?.total || 0), safeProdId);
             } else {
-              // Baixa EXCLUSIVAMENTE no produto principal (não altera o estoque das variações!)
+              // Produto simples: baixa direta no produto
               updateStock.run(safeQty, safeProdId);
             }
 
@@ -3737,6 +3739,8 @@ async function startServer() {
                 const qty = Number(item.quantity) || 0;
                 if (item.variant_id) {
                   updateVariantStock.run(qty, item.variant_id);
+                  const sumRow = db.prepare("SELECT COALESCE(SUM(stock), 0) as total FROM product_variants WHERE product_id = ?").get(item.product_id) as any;
+                  db.prepare("UPDATE products SET stock = ? WHERE id = ?").run(Number(sumRow?.total || 0), item.product_id);
                 } else {
                   updateStock.run(qty, item.product_id);
                 }

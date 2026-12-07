@@ -65,37 +65,11 @@ export const ProductVariantSelectorModal: React.FC<ProductVariantSelectorModalPr
   const [searchTerm, setSearchTerm] = useState<string>('');
   const lastOpenedKeyRef = React.useRef<string>('');
 
-  // Mantém o Produto Principal (ex.: KMB-40682) + todas as Variações (ex.: KMB-40683) como opções independentes
+  // Regra definitiva: produto agrupador não pode ser vendido usando o estoque agregado.
+  // Apenas variações comercializáveis (com SKU, EAN, preço e estoque próprios) aparecem para venda.
   const allSelectableOptions = useMemo(() => {
-    const list: ProductVariantItem[] = [...(variants || [])];
-    if (product) {
-      const parentSku = String(product.sku || '').trim();
-      const parentEan = String(product.barcode || '').trim();
-      const sameAsAnyVariant = list.some(
-        v =>
-          (parentSku && String(v.sku || '').trim().toLowerCase() === parentSku.toLowerCase()) ||
-          (parentEan && String(v.barcode || '').trim() === parentEan)
-      );
-      if (!sameAsAnyVariant && (parentSku || parentEan)) {
-        list.unshift({
-          id: -1, // Produto Principal (baixa exclusiva em products.stock)
-          product_id: Number(product.id),
-          sku: parentSku,
-          barcode: parentEan,
-          purchase_price: Number(product.purchase_price) || 0,
-          sale_price: Number(product.sale_price) || 0,
-          sale_price_credit: Number(product.sale_price_credit) || 0,
-          sale_price_wholesale: Number(product.sale_price_wholesale) || 0,
-          stock: Number(product.stock) || 0,
-          location: product.location || '',
-          image_url: product.image_url || '',
-          status: 'Ativo',
-          attribute_combination: { Variacao: `${product.description} (Produto Principal)` }
-        });
-      }
-    }
-    return list;
-  }, [variants, product]);
+    return [...(variants || [])];
+  }, [variants]);
 
   // Reinicia estados apenas ao abrir com um novo produto (nunca reseta durante seleção manual!)
   React.useEffect(() => {
