@@ -65,23 +65,55 @@ export const ProductVariantSelectorModal: React.FC<ProductVariantSelectorModalPr
   const [searchTerm, setSearchTerm] = useState<string>('');
   const lastOpenedKeyRef = React.useRef<string>('');
 
+  // Inclui o Produto Principal como opção selecionável quando ele possui SKU/EAN próprio distinto das variações
+  const allSelectableOptions = useMemo(() => {
+    const list: ProductVariantItem[] = [...(variants || [])];
+    if (product) {
+      const parentSku = String(product.sku || '').trim();
+      const parentEan = String(product.barcode || '').trim();
+      const sameAsAnyVariant = list.some(
+        v =>
+          (parentSku && String(v.sku || '').trim().toLowerCase() === parentSku.toLowerCase()) ||
+          (parentEan && String(v.barcode || '').trim() === parentEan)
+      );
+      if (!sameAsAnyVariant && (parentSku || parentEan)) {
+        list.unshift({
+          id: -1, // Marcador explícito de Produto Principal
+          product_id: Number(product.id),
+          sku: parentSku,
+          barcode: parentEan,
+          purchase_price: Number(product.purchase_price) || 0,
+          sale_price: Number(product.sale_price) || 0,
+          sale_price_credit: Number(product.sale_price_credit) || 0,
+          sale_price_wholesale: Number(product.sale_price_wholesale) || 0,
+          stock: Math.max(1, Number(product.stock) || 0),
+          location: product.location || '',
+          image_url: product.image_url || '',
+          status: 'Ativo',
+          attribute_combination: { Variacao: `${product.description} (Produto Principal)` }
+        });
+      }
+    }
+    return list;
+  }, [variants, product]);
+
   // Reinicia estados apenas ao abrir com um novo produto (nunca reseta durante seleção manual!)
   React.useEffect(() => {
     if (!isOpen) {
       lastOpenedKeyRef.current = '';
       return;
     }
-    const openKey = `${product?.id ?? 'none'}:${variants?.length ?? 0}`;
+    const openKey = `${product?.id ?? 'none'}:${allSelectableOptions.length}`;
     if (lastOpenedKeyRef.current === openKey) return;
     lastOpenedKeyRef.current = openKey;
 
-    if (variants && variants.length > 0) {
-      const firstWithStock = variants.find(v => (Number(v.stock) || 0) > 0 && v.status !== 'Inativo');
-      setSelectedVariantId(firstWithStock ? firstWithStock.id : variants[0].id);
+    if (allSelectableOptions.length > 0) {
+      const firstWithStock = allSelectableOptions.find(v => (Number(v.stock) || 0) > 0 && v.status !== 'Inativo');
+      setSelectedVariantId(firstWithStock ? firstWithStock.id : allSelectableOptions[0].id);
       setQuantity(1);
       setSearchTerm('');
     }
-  }, [isOpen, product?.id, variants?.length]);
+  }, [isOpen, product?.id, allSelectableOptions.length]);
 
   const getEffectivePrice = (v: ProductVariantItem): number => {
     if ((chargeType === 'credito_30_dias' || chargeType === 'fiado') && v.sale_price_credit && Number(v.sale_price_credit) > 0) {
@@ -116,10 +148,9 @@ export const ProductVariantSelectorModal: React.FC<ProductVariantSelectorModalPr
     return vals.length > 0 ? vals.join(' - ') : (v.sku || 'Opção');
   };
 
-  // Separa e ordena: primeiro as variações COM estoque, depois as SEM estoque (em vermelho e bloqueadas)
+  // Separa e ordena: primeiro as opções COM estoque, depois as SEM estoque (em vermelho e bloqueadas)
   const processedVariants = useMemo(() => {
-    if (!variants || !Array.isArray(variants)) return [];
-    const list = [...variants];
+    const list = [...allSelectableOptions];
     // Filtro de busca interna rápida por cor, ano, sku, barcode ou nome
     const filtered = searchTerm.trim() === ''
       ? list
@@ -132,19 +163,21 @@ export const ProductVariantSelectorModal: React.FC<ProductVariantSelectorModalPr
           return label.includes(q) || sku.includes(q) || ean.includes(q) || loc.includes(q);
         });
 
-    // Ordenação: 1. Com estoque primeiro (v.stock > 0), 2. Sem estoque depois
+    // Ordenação: 1. Com estoque primeiro (v.stock > 0), 2. Produto Principal primeiro entre os com estoque
     return filtered.sort((a, b) => {
-      const aStock = (a.stock || 0) > 0 ? 1 : 0;
-      const bStock = (b.stock || 0) > 0 ? 1 : 0;
-      if (aStock !== bStock) return bStock - aStock; // 1 antes de 0
+      const aStock = (Number(a.stock) || 0) > 0 ? 1 : 0;
+      const bStock = (Number(b.stock) || 0) > 0 ? 1 : 0;
+      if (aStock !== bStock) return bStock - aStock;
+      if (a.id === -1 && b.id !== -1) return -1;
+      if (b.id === -1 && a.id !== -1) return 1;
       return getVariantLabel(a).localeCompare(getVariantLabel(b));
     });
-  }, [variants, searchTerm]);
+  }, [allSelectableOptions, searchTerm]);
 
   // Se não estiver aberto ou não tiver produto, NÃO RENDERIZA NADA (mas todos os hooks já foram chamados)
   if (!isOpen || !product) return null;
 
-  const selectedVariant = variants.find(v => String(v.id) === String(selectedVariantId)) || null;
+  const selectedVariant = allSelectableOptions.find(v => String(v.id) === String(selectedVariantId)) || null;
   const effectivePrice = selectedVariant ? getEffectivePrice(selectedVariant) : 0;
   const totalPrice = effectivePrice * quantity;
   const isSelectedOutOfStock = !selectedVariant || (Number(selectedVariant.stock) || 0) <= 0;

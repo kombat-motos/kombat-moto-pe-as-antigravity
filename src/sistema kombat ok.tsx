@@ -2428,13 +2428,18 @@ export default function App() {
     const varDesc = selected.variantDescription || variant.sku || 'Variação';
     const fullDesc = selected.fullDescription || varDesc;
 
+    const isMainProductOption = Number(variant.id) === -1;
     setPdvForm(prev => {
-      const existing = prev.items.find(i => String(i.variant_id) === String(variant.id));
+      const existing = isMainProductOption
+        ? prev.items.find(i => i.product_id === parentId && !i.variant_id)
+        : prev.items.find(i => String(i.variant_id) === String(variant.id));
       if (existing) {
         return {
           ...prev,
           items: prev.items.map(i =>
-            String(i.variant_id) === String(variant.id) ? { ...i, quantity: i.quantity + qty } : i
+            (isMainProductOption ? (i.product_id === parentId && !i.variant_id) : String(i.variant_id) === String(variant.id))
+              ? { ...i, quantity: i.quantity + qty }
+              : i
           )
         };
       }
@@ -2444,11 +2449,10 @@ export default function App() {
           ...prev.items,
           {
             product_id: parentId,
-            variant_id: variant.id,
-            variant_description: varDesc,
+            ...(isMainProductOption ? {} : { variant_id: variant.id, variant_description: varDesc }),
             sku: selected.sku || variant.sku || '',
             barcode: selected.barcode || variant.barcode || '',
-            description: fullDesc,
+            description: isMainProductOption ? (productForVariantSelection?.description || fullDesc) : fullDesc,
             quantity: qty,
             price: effectivePrice
           }
