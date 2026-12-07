@@ -3633,8 +3633,9 @@ async function startServer() {
             const qty = Number(item.quantity) || 0;
             if (item.variant_id) {
               updateVariantStockAdd.run(qty, item.variant_id);
+            } else {
+              updateStockAdd.run(qty, item.product_id);
             }
-            updateStockAdd.run(qty, item.product_id);
           }
         }
 
@@ -3655,8 +3656,9 @@ async function startServer() {
           if (safeProdId && (item.type === 'Peça' || !item.type)) {
             if (safeVariantId) {
               updateVariantStockSub.run(safeQty, safeVariantId);
+            } else {
+              updateStockSub.run(safeQty, safeProdId);
             }
-            updateStockSub.run(safeQty, safeProdId);
           }
         }
       }
@@ -3735,8 +3737,9 @@ async function startServer() {
                 const qty = Number(item.quantity) || 0;
                 if (item.variant_id) {
                   updateVariantStock.run(qty, item.variant_id);
+                } else {
+                  updateStock.run(qty, item.product_id);
                 }
-                updateStock.run(qty, item.product_id);
                 try {
                   insertRevertMov.run(currentUserId, item.product_id, item.variant_id || null, qty, resolvedSaleId, currentUsername);
                 } catch (e) {}
