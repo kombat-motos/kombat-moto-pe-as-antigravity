@@ -277,14 +277,17 @@ const OSTab: React.FC<OSTabProps> = ({
                 
                 const partsCost = partsItems.reduce((acc, item) => {
                   const product = products.find(p => p.id === item.product_id);
-                  const purchasePrice = product ? product.purchase_price : 0;
-                  return acc + (purchasePrice * item.quantity);
+                  const variant = item.variant_id && Array.isArray(product?.variants)
+                    ? product.variants.find((v: any) => String(v.id) === String(item.variant_id))
+                    : null;
+                  const purchasePrice = Number(variant?.purchase_price) || Number(product?.purchase_price) || 0;
+                  return acc + (purchasePrice * (Number(item.quantity) || 0));
                 }, 0);
 
                 const partsProfit = partsTotal - partsCost;
 
-                const totalMecanico = os.commission + totalAdicionais;
-                const lucroLoja = os.total - totalMecanico;
+                const totalMecanico = (Number(os.commission) || 0) + totalAdicionais;
+                const lucroLoja = (Number(os.total) || 0) - partsCost - totalMecanico;
                 return (
                   <>
                     <div className="bg-slate-50 p-3 rounded-xl dark:bg-slate-900">

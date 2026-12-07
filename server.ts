@@ -4964,14 +4964,26 @@ async function startServer() {
           });
         }
 
-        // 5. Insert into servico_pecas
+        // 5. Insert into servico_pecas + baixa de estoque (mesma regra do PDV: variação ou produto simples)
         const insertPeca = db.prepare(`
-          INSERT INTO servico_pecas (servico_id, product_id, description, quantity, price)
-          VALUES (?, ?, ?, ?, ?)
+          INSERT INTO servico_pecas (servico_id, product_id, variant_id, description, quantity, price)
+          VALUES (?, ?, ?, ?, ?, ?)
         `);
+        const updateProdStockSub = db.prepare("UPDATE products SET stock = stock - ? WHERE id = ?");
+        const updateVarStockSub = db.prepare("UPDATE product_variants SET stock = stock - ? WHERE id = ?");
         if (Array.isArray(items)) {
           for (const item of items) {
-            insertPeca.run(servicoId, item.product_id, item.description, item.quantity, item.price || item.unit_value);
+            const safeQty = Number(item.quantity) || 0;
+            const safeProdId = item.product_id ? Number(item.product_id) : null;
+            const safeVarId = item.variant_id ? Number(item.variant_id) : null;
+            insertPeca.run(servicoId, safeProdId, safeVarId, item.description, safeQty, item.price || item.unit_value);
+            if (safeProdId && safeQty > 0) {
+              if (safeVarId) {
+                updateVarStockSub.run(safeQty, safeVarId);
+              } else {
+                updateProdStockSub.run(safeQty, safeProdId);
+              }
+            }
           }
         }
         return servicoId;
@@ -4997,15 +5009,36 @@ async function startServer() {
           WHERE id = ? AND user_id = ?
         `).run(cliente_id, customer_name, whatsapp, motorcycle_details, motorcycle_year, motorcycle_plate, service_requested, mechanic_id, mechanic_name, status, entry_date, delivery_forecast, labor_value || 0, parts_value || 0, total_value, observacoes, servicoId, userId);
 
-        // Re-create parts
+        // Reverter estoque dos itens antigos antes de regravar
+        const oldPecas = db.prepare("SELECT * FROM servico_pecas WHERE servico_id = ?").all(servicoId) as any[];
+        const updateProdStockAdd = db.prepare("UPDATE products SET stock = stock + ? WHERE id = ?");
+        const updateVarStockAdd = db.prepare("UPDATE product_variants SET stock = stock + ? WHERE id = ?");
+        for (const op of oldPecas) {
+          const oldQty = Number(op.quantity) || 0;
+          if (op.product_id && oldQty > 0) {
+            if (op.variant_id) updateVarStockAdd.run(oldQty, op.variant_id);
+            else updateProdStockAdd.run(oldQty, op.product_id);
+          }
+        }
+
+        // Re-create parts + baixa dos novos itens
         db.prepare("DELETE FROM servico_pecas WHERE servico_id = ?").run(servicoId);
         const insertPeca = db.prepare(`
-          INSERT INTO servico_pecas (servico_id, product_id, description, quantity, price)
-          VALUES (?, ?, ?, ?, ?)
+          INSERT INTO servico_pecas (servico_id, product_id, variant_id, description, quantity, price)
+          VALUES (?, ?, ?, ?, ?, ?)
         `);
+        const updateProdStockSub = db.prepare("UPDATE products SET stock = stock - ? WHERE id = ?");
+        const updateVarStockSub = db.prepare("UPDATE product_variants SET stock = stock - ? WHERE id = ?");
         if (Array.isArray(items)) {
           for (const item of items) {
-            insertPeca.run(servicoId, item.product_id, item.description, item.quantity, item.price || item.unit_value);
+            const safeQty = Number(item.quantity) || 0;
+            const safeProdId = item.product_id ? Number(item.product_id) : null;
+            const safeVarId = item.variant_id ? Number(item.variant_id) : null;
+            insertPeca.run(servicoId, safeProdId, safeVarId, item.description, safeQty, item.price || item.unit_value);
+            if (safeProdId && safeQty > 0) {
+              if (safeVarId) updateVarStockSub.run(safeQty, safeVarId);
+              else updateProdStockSub.run(safeQty, safeProdId);
+            }
           }
         }
       });
@@ -5040,12 +5073,18 @@ async function startServer() {
 
     try {
       const cancelTx = db.transaction(() => {
-        // 1. Reverter peças de volta ao estoque
+        // 1. Reverter peças de volta ao estoque (variação se variant_id, senão produto principal)
         const pecas = db.prepare("SELECT * FROM servico_pecas WHERE servico_id = ?").all(servicoId) as any[];
         const updateStock = db.prepare("UPDATE products SET stock = stock + ? WHERE id = ?");
+        const updateVarStock = db.prepare("UPDATE product_variants SET stock = stock + ? WHERE id = ?");
         for (const p of pecas) {
           if (p.product_id) {
-            updateStock.run(p.quantity, p.product_id);
+            const qty = Number(p.quantity) || 0;
+            if (p.variant_id) {
+              updateVarStock.run(qty, p.variant_id);
+            } else {
+              updateStock.run(qty, p.product_id);
+            }
           }
         }
 
