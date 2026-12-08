@@ -8,7 +8,7 @@ import {
   Search, ChevronDown, ChevronUp, MessageCircle, Printer, Receipt,
   RotateCcw, Plus, Edit2, Trash2, Lock, Unlock, Send, Settings,
   BarChart3, Layers, ArrowDownCircle, ArrowUpCircle, RefreshCw,
-  FileSpreadsheet, Calendar, Handshake, ShieldCheck, ShieldAlert,
+  FileSpreadsheet, FileText, Calendar, Handshake, ShieldCheck, ShieldAlert,
   Banknote, QrCode, CreditCard, Eye, Upload, Copy, X
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
@@ -37,6 +37,7 @@ import { generateConsolidatedPDF } from '../cobranca/CobrancaPDFGenerator';
 import { CustomerDebtGroup as LegacyDebtGroup, CollectionSettingsV4 } from '../cobranca/types';
 import { FeesAndPaymentsTab } from '../fees/FeesAndPaymentsTab';
 import { DueTodayTab } from './DueTodayTab';
+import { CustomerClosingTab } from './CustomerClosingTab';
 import Modal from '../Modal';
 
 export type FinancialSubTab =
@@ -48,7 +49,8 @@ export type FinancialSubTab =
   | 'caixa'
   | 'relatorios'
   | 'taxas'
-  | 'vencimentos_dia';
+  | 'vencimentos_dia'
+  | 'fechamento_clientes';
 
 export interface UnifiedFinancialModuleProps {
   sales?: any[];
@@ -710,7 +712,8 @@ export const UnifiedFinancialModule: React.FC<UnifiedFinancialModuleProps> = ({
     { id: 'caixa', label: 'Fluxo de caixa', icon: <Wallet size={16} /> },
     { id: 'relatorios', label: 'Relatórios financeiros', icon: <FileSpreadsheet size={16} /> },
     { id: 'taxas', label: 'Taxas e pagamentos', icon: <CreditCard size={16} /> },
-    { id: 'vencimentos_dia', label: 'Vencimentos do Dia', icon: <Calendar size={16} />, badge: dueTodayCount }
+    { id: 'vencimentos_dia', label: 'Vencimentos do Dia', icon: <Calendar size={16} />, badge: dueTodayCount },
+    { id: 'fechamento_clientes', label: 'Fechamento de Clientes', icon: <FileText size={16} /> }
   ];
 
   const pixKey = collectionSettings?.pix_key || companyData?.cnpj || companyData?.telefone || '12.802.931/0001-92';
@@ -1958,6 +1961,13 @@ export const UnifiedFinancialModule: React.FC<UnifiedFinancialModuleProps> = ({
           }
           onCountChange={setDueTodayCount}
           refreshTrigger={dueTodayRefreshTick}
+        />
+      )}
+
+      {activeTab === 'fechamento_clientes' && (
+        <CustomerClosingTab
+          companyData={companyData}
+          companyLogo={companyLogo}
         />
       )}
 
