@@ -3528,6 +3528,26 @@ async function startServer() {
         }
       }
       
+      // 1.7 Register InfinitePay Card Transaction in reconciliation ledger (atomic, backend-calculated, idempotent)
+      feesService.recordSaleCardTransactionIfNeeded({
+        saleId: id,
+        osId: req.body.os_id ? parseInt(req.body.os_id) : null,
+        saleType: type,
+        paymentMethod: payment_method,
+        paymentStatus: payment_status,
+        customerId: safeCustId,
+        customerName: customer_name || 'Consumidor',
+        totalReais: safeTotal,
+        originalAmountReais: req.body.original_amount !== undefined && req.body.original_amount !== null ? parseFloat(req.body.original_amount) : null,
+        channel: req.body.card_channel || null,
+        brand: req.body.card_brand || null,
+        installments: req.body.installments ? parseInt(req.body.installments) : 1,
+        passThrough: req.body.pass_through !== undefined ? Boolean(req.body.pass_through) : true,
+        absorbReason: req.body.absorb_reason || null,
+        nsuCode: req.body.nsu_code || null,
+        createdBy: req.user?.name || req.user?.username || 'Operador'
+      });
+
       // 2. Insert Items & Update Stock (suporta Variações e Produtos Simples)
       const insertItem = db.prepare("INSERT INTO sale_items (sale_id, product_id, description, quantity, price, type, variant_id, variant_description) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
       const updateStock = db.prepare("UPDATE products SET stock = stock - ? WHERE id = ?");
@@ -3669,6 +3689,26 @@ async function startServer() {
           console.warn('[CASH SALE SYNC WARN]', cashSyncErr);
         }
       }
+
+      // 1.7 Register InfinitePay Card Transaction on Sale/OS edit/payment (atomic, idempotent)
+      feesService.recordSaleCardTransactionIfNeeded({
+        saleId: req.params.id,
+        osId: req.body.os_id ? parseInt(req.body.os_id) : null,
+        saleType: existingSaleRow?.type || 'Balcão',
+        paymentMethod: payment_method,
+        paymentStatus: payment_status,
+        customerId: safeCustId,
+        customerName: customer_name || 'Consumidor',
+        totalReais: safePaidTotal > 0 ? safePaidTotal : safeTotal,
+        originalAmountReais: req.body.original_amount !== undefined && req.body.original_amount !== null ? parseFloat(req.body.original_amount) : null,
+        channel: req.body.card_channel || null,
+        brand: req.body.card_brand || null,
+        installments: req.body.installments ? parseInt(req.body.installments) : 1,
+        passThrough: req.body.pass_through !== undefined ? Boolean(req.body.pass_through) : true,
+        absorbReason: req.body.absorb_reason || null,
+        nsuCode: req.body.nsu_code || null,
+        createdBy: req.user?.name || req.user?.username || 'Operador'
+      });
       
       // 2. Reversal logic for stock ONLY if items/sale_items provided
       const itemsToUpdate = Array.isArray(sale_items) ? sale_items : (Array.isArray(req.body.items) ? req.body.items : null);
@@ -3884,6 +3924,12 @@ async function startServer() {
           cancelCreditIso,
           resolvedSaleId,
           saleId
+        );
+        // 3.1 Cancelar transação InfinitePay vinculada a esta venda (preservando auditoria)
+        feesService.cancelCardTransactionsBySaleId(
+          resolvedSaleId,
+          req.user?.name || req.user?.username || 'Operador',
+          String(reason || 'Cancelamento de venda')
         );
         try {
           db.prepare("UPDATE agendamentos SET sale_id = NULL WHERE sale_id = ? OR sale_id = ?").run(resolvedSaleId, saleId);
