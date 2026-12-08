@@ -3635,6 +3635,40 @@ async function startServer() {
         saleType: existingSaleRow?.type || 'Balcão',
         installments: parseInt(req.body.installments) || 1
       });
+
+      // 1.6 Sync Cash Flow entry on Sale/OS edit or payment (garante valor integral: peças + mão de obra + descontos)
+      if (payment_status === 'Pago' && payment_method !== 'Fiado' && safeChargeType !== 'credito_30_dias' && safeTotal > 0) {
+        try {
+          const effectiveCashAmount = safePaidTotal > 0 ? safePaidTotal : safeTotal;
+          const normMethod = normalizePaymentMethod(payment_method);
+          const existingCash = db.prepare("SELECT id FROM cash_transactions WHERE sale_id = ? AND type = 'Entrada' AND category = 'VENDA_A_VISTA'").get(req.params.id) as any;
+          const descCash = `Venda #${String(req.params.id).substring(0, 8).toUpperCase()} - ${customer_name || 'Consumidor'} (${normMethod})`;
+          if (existingCash) {
+            db.prepare(`
+              UPDATE cash_transactions
+              SET amount = ?, payment_method = ?, description = ?
+              WHERE id = ?
+            `).run(effectiveCashAmount, normMethod, descCash, existingCash.id);
+          } else {
+            const openSession = db.prepare("SELECT id FROM cash_sessions WHERE status = 'Aberto' ORDER BY opened_at DESC LIMIT 1").get() as any;
+            db.prepare(`
+              INSERT INTO cash_transactions (user_id, session_id, type, amount, description, created_at, payment_method, category, sale_id, operator_name)
+              VALUES (?, ?, 'Entrada', ?, ?, ?, ?, 'VENDA_A_VISTA', ?, ?)
+            `).run(
+              req.user!.id,
+              openSession ? openSession.id : null,
+              effectiveCashAmount,
+              descCash,
+              paid_date || existingSaleRow?.date || new Date().toISOString(),
+              normMethod,
+              req.params.id,
+              req.user?.name || req.user?.username || 'Operador'
+            );
+          }
+        } catch (cashSyncErr) {
+          console.warn('[CASH SALE SYNC WARN]', cashSyncErr);
+        }
+      }
       
       // 2. Reversal logic for stock ONLY if items/sale_items provided
       const itemsToUpdate = Array.isArray(sale_items) ? sale_items : (Array.isArray(req.body.items) ? req.body.items : null);
@@ -3766,23 +3800,61 @@ async function startServer() {
             }
           }
 
-          // 2. Estorno financeiro de caixa caso haja valor pago
+          // 2. Estorno financeiro de caixa na MESMA modalidade de pagamento original (idempotente, sem fallback para Dinheiro)
           const paidAmount = Number(sale.paid_total || 0) || (sale.payment_status === 'Pago' ? Number(sale.total || 0) : 0);
-          if (paidAmount > 0) {
-            try {
+          try {
+            const alreadyReversed = db.prepare(
+              "SELECT id FROM cash_transactions WHERE sale_id = ? AND type = 'Saída' AND category = 'ESTORNO_VENDA'"
+            ).get(resolvedSaleId);
+            if (!alreadyReversed) {
               const openSession = db.prepare("SELECT id FROM cash_sessions WHERE status = 'Aberto' AND user_id = ? ORDER BY opened_at DESC LIMIT 1").get(currentUserId) as any;
-              db.prepare(`
-                INSERT INTO cash_transactions (user_id, session_id, type, amount, description, created_at)
-                VALUES (?, ?, 'Saída', ?, ?, CURRENT_TIMESTAMP)
-              `).run(
-                currentUserId,
-                openSession ? openSession.id : null,
-                paidAmount,
-                `[ESTORNO AUTOMÁTICO] Exclusão da Venda #${resolvedSaleId}`
-              );
-            } catch (cashErr) {
-              console.warn("[CASH REVERT WARN]", cashErr);
+              const origEntries = db.prepare(
+                "SELECT id, amount, payment_method FROM cash_transactions WHERE sale_id = ? AND type = 'Entrada'"
+              ).all(resolvedSaleId) as any[];
+              const nowCashIso = new Date().toISOString();
+
+              if (origEntries.length > 0) {
+                for (const orig of origEntries) {
+                  const origAmt = Number(orig.amount || 0);
+                  if (origAmt <= 0) continue;
+                  const origMethod = orig.payment_method
+                    ? normalizePaymentMethod(orig.payment_method)
+                    : (sale.payment_method ? normalizePaymentMethod(sale.payment_method) : null);
+                  if (!origMethod) continue;
+                  db.prepare(`
+                    INSERT INTO cash_transactions (user_id, session_id, type, amount, description, created_at, payment_method, category, sale_id, reversed_from_id, operator_name)
+                    VALUES (?, ?, 'Saída', ?, ?, ?, ?, 'ESTORNO_VENDA', ?, ?, ?)
+                  `).run(
+                    currentUserId,
+                    openSession ? openSession.id : null,
+                    origAmt,
+                    `[ESTORNO AUTOMÁTICO] Exclusão da Venda #${resolvedSaleId} (${origMethod})`,
+                    nowCashIso,
+                    origMethod,
+                    resolvedSaleId,
+                    orig.id,
+                    req.user?.name || req.user?.username || 'Operador'
+                  );
+                }
+              } else if (paidAmount > 0 && sale.payment_method && sale.payment_method !== 'Fiado') {
+                const origMethod = normalizePaymentMethod(sale.payment_method);
+                db.prepare(`
+                  INSERT INTO cash_transactions (user_id, session_id, type, amount, description, created_at, payment_method, category, sale_id, operator_name)
+                  VALUES (?, ?, 'Saída', ?, ?, ?, ?, 'ESTORNO_VENDA', ?, ?)
+                `).run(
+                  currentUserId,
+                  openSession ? openSession.id : null,
+                  paidAmount,
+                  `[ESTORNO AUTOMÁTICO] Exclusão da Venda #${resolvedSaleId} (${origMethod})`,
+                  nowCashIso,
+                  origMethod,
+                  resolvedSaleId,
+                  req.user?.name || req.user?.username || 'Operador'
+                );
+              }
             }
+          } catch (cashErr) {
+            console.warn("[CASH REVERT WARN]", cashErr);
           }
         }
 
