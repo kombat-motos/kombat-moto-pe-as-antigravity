@@ -588,23 +588,25 @@ export class FeesService {
     const installments = modality === 'DEBITO' ? 1 : Math.max(1, Math.min(12, Number(params.installments) || 1));
     const passThrough = params.passThrough !== undefined && params.passThrough !== null ? Boolean(params.passThrough) : true;
     const grossCents = toCents(params.totalReais);
-    const baseCents = params.originalAmountReais && params.originalAmountReais > 0
-      ? toCents(params.originalAmountReais)
-      : grossCents;
+    const hasOriginal = Boolean(params.originalAmountReais && params.originalAmountReais > 0);
+    const baseReais = hasOriginal ? Number(params.originalAmountReais) : params.totalReais;
+    const baseCents = toCents(baseReais);
 
-    const calc = this.calculate({
+    const sim = this.simulate({
+      net_amount: baseReais,
       channel,
       brand,
       modality,
       installments,
-      original_amount_cents: baseCents,
       pass_through: passThrough,
     });
 
-    const finalGrossCents = params.originalAmountReais && params.originalAmountReais > 0 ? calc.gross_charged_cents : grossCents;
-    const finalFeeCents = Math.round((finalGrossCents * calc.rate_percent) / 100);
+    const ratePercent = Number(sim.rate_percent ?? 0);
+    const ruleVersion = Number(sim.rule_version ?? 1);
+    const finalGrossCents = hasOriginal && sim.available && sim.gross_total_cents > 0 ? sim.gross_total_cents : grossCents;
+    const finalFeeCents = Math.round((finalGrossCents * ratePercent) / 100);
     const finalNetCents = Math.max(0, finalGrossCents - finalFeeCents);
-    const finalOriginalCents = params.originalAmountReais && params.originalAmountReais > 0 ? baseCents : (passThrough ? finalNetCents : finalGrossCents);
+    const finalOriginalCents = hasOriginal ? baseCents : (passThrough ? finalNetCents : finalGrossCents);
     const finalSurchargeCents = Math.max(0, finalGrossCents - finalOriginalCents);
 
     const originType = params.osId || String(params.saleType || '').toUpperCase().includes('OS') || String(params.saleType || '').toUpperCase().includes('OFICINA')
@@ -624,8 +626,8 @@ export class FeesService {
       modality: modality as any,
       installments,
       pass_through: passThrough,
-      rate_percent: calc.rate_percent,
-      rule_version: calc.rule_version,
+      rate_percent: ratePercent,
+      rule_version: ruleVersion,
       original_amount_cents: finalOriginalCents,
       gross_charged_cents: finalGrossCents,
       surcharge_cents: finalSurchargeCents,
