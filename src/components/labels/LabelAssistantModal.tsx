@@ -114,13 +114,24 @@ export default function LabelAssistantModal({
     } else if (initialProduct) {
       setBatchQueue([]);
       const canonicalId = initialProduct.is_variant
-        ? String(initialProduct.id)
-        : `prod-${initialProduct.id}`;
-      const matchInCatalog = printableCatalog.find(item => String(item.id) === canonicalId);
+        ? String(initialProduct.id).startsWith('var-')
+          ? String(initialProduct.id)
+          : `var-${initialProduct.variant_id || initialProduct.id}`
+        : String(initialProduct.id).startsWith('prod-')
+          ? String(initialProduct.id)
+          : `prod-${initialProduct.id}`;
+      const matchInCatalog = printableCatalog.find(
+        (item) =>
+          String(item.id) === canonicalId ||
+          (initialProduct.is_variant &&
+            initialProduct.variant_id &&
+            item.is_variant &&
+            Number(item.variant_id) === Number(initialProduct.variant_id)),
+      );
       setSelectedProduct(matchInCatalog || { ...initialProduct, id: canonicalId });
-    } else if (printableCatalog.length > 0) {
+    } else {
       setBatchQueue([]);
-      setSelectedProduct(printableCatalog[0]);
+      setSelectedProduct(null);
     }
   }, [isOpen, initialProduct, batchItems, printableCatalog]);
 
@@ -208,11 +219,19 @@ export default function LabelAssistantModal({
   };
 
   // Fallback apenas se nenhum item estiver selecionado quando o catálogo carregar
+  // Fonte única de verdade na busca: se o usuário buscou por EAN/SKU/nome e o item atual não está nos filtrados,
+  // sincroniza automaticamente selectedProduct com o primeiro resultado filtrado (evita divergência visual do <select>)
   useEffect(() => {
-    if (isOpen && !selectedProduct && printableCatalog.length > 0) {
-      setSelectedProduct(printableCatalog[0]);
+    if (!isOpen || batchQueue.length > 0) return;
+    if (!productSearch.trim()) return;
+    if (filteredCatalog.length === 0) return;
+    const currentStillVisible =
+      selectedProduct &&
+      filteredCatalog.some((p) => String(p.id) === String(selectedProduct.id));
+    if (!currentStillVisible) {
+      setSelectedProduct(filteredCatalog[0]);
     }
-  }, [isOpen, selectedProduct, printableCatalog]);
+  }, [isOpen, productSearch, filteredCatalog, selectedProduct, batchQueue.length]);
 
   // Carregar calibrações e estados de folha do localStorage e do backend
   useEffect(() => {
@@ -682,14 +701,24 @@ export default function LabelAssistantModal({
       return;
     }
 
-    const prod = selectedProduct || {
-      description: 'PRODUTO NÃO SELECIONADO',
-      sku: 'SKU-000',
-      barcode: '789000000000',
-      brand: 'KOMBAT',
-      application: 'GERAL',
-      location: 'ESTOQUE'
-    };
+    if (!selectedProduct) {
+      alert('Nenhum produto ou variação selecionado. Selecione o item desejado antes de imprimir.');
+      return;
+    }
+
+    if (
+      batchQueue.length === 0 &&
+      productSearch.trim().length > 0 &&
+      filteredCatalog.length > 0 &&
+      !filteredCatalog.some((p) => String(p.id) === String(selectedProduct.id))
+    ) {
+      alert(
+        'Divergência detectada entre a busca e o item selecionado. Selecione novamente o produto/variação antes de imprimir.',
+      );
+      return;
+    }
+
+    const prod = selectedProduct;
 
     const barcodeValue = prod.barcode || prod.sku || 'KOMBAT';
     const barcodeUrl = `https://bwipjs-api.metafloor.com/?bcid=code128&text=${encodeURIComponent(barcodeValue)}&scale=2&height=6&includetext`;
@@ -1354,15 +1383,27 @@ export default function LabelAssistantModal({
                         className="w-full px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-white outline-none focus:border-rose-500"
                       />
                       <select
-                        value={selectedProduct?.id || ''}
+                        value={
+                          selectedProduct &&
+                          filteredCatalog.some((p) => String(p.id) === String(selectedProduct.id))
+                            ? String(selectedProduct.id)
+                            : ''
+                        }
                         onChange={(e) => {
-                          const found = printableCatalog.find(p => String(p.id) === e.target.value);
+                          const found =
+                            filteredCatalog.find((p) => String(p.id) === e.target.value) ||
+                            printableCatalog.find((p) => String(p.id) === e.target.value);
                           if (found) setSelectedProduct(found);
                         }}
                         className="w-full px-3 py-2 rounded-xl text-xs font-bold bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-white outline-none"
                       >
+                        <option value="" disabled>
+                          {filteredCatalog.length === 0
+                            ? 'Nenhum produto ou variação encontrado'
+                            : '-- Selecione um produto ou variação --'}
+                        </option>
                         {filteredCatalog.slice(0, 300).map(p => (
-                          <option key={p.id} value={p.id}>
+                          <option key={p.id} value={String(p.id)}>
                             {p.is_variant ? `[VARIAÇÃO] ${p.description}` : p.description} ({p.sku || p.barcode || 'S/ SKU'})
                           </option>
                         ))}
