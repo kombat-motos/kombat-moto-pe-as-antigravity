@@ -3817,6 +3817,11 @@ async function startServer() {
                 for (const orig of origEntries) {
                   const origAmt = Number(orig.amount || 0);
                   if (origAmt <= 0) continue;
+                  // Evita estorno duplicado caso este lançamento específico já tenha sido estornado individualmente
+                  const origAlreadyReversed = db.prepare(
+                    "SELECT id FROM cash_transactions WHERE reversed_from_id = ? AND type = 'Saída'"
+                  ).get(orig.id);
+                  if (origAlreadyReversed) continue;
                   const origMethod = orig.payment_method
                     ? normalizePaymentMethod(orig.payment_method)
                     : (sale.payment_method ? normalizePaymentMethod(sale.payment_method) : null);
@@ -3858,13 +3863,20 @@ async function startServer() {
           }
         }
 
-        // 3. Remover crédito, histórico de cobrança e desvincular agendamento
+        // 3. Cancelar contas a receber / parcelas vinculadas a esta venda (soft-cancel preservando auditoria e sem falhar em FK)
+        const cancelCreditIso = new Date().toISOString();
         try {
-          db.prepare("DELETE FROM collection_history WHERE credit_id IN (SELECT id FROM credit WHERE sale_id = ? OR sale_id = ?)").run(resolvedSaleId, saleId);
-        } catch (e) {}
-        try {
-          db.prepare("DELETE FROM credit WHERE sale_id = ? OR sale_id = ?").run(resolvedSaleId, saleId);
-        } catch (e) {}
+          db.prepare(`
+            UPDATE credit
+            SET status = 'Cancelado',
+                remaining_cents = 0,
+                updated_at = ?
+            WHERE (sale_id = ? OR sale_id = ?)
+              AND (status IS NULL OR status != 'Cancelado')
+          `).run(cancelCreditIso, resolvedSaleId, saleId);
+        } catch (creditCancelErr) {
+          console.warn("[CREDIT CANCEL WARN]", creditCancelErr);
+        }
         try {
           db.prepare("UPDATE agendamentos SET sale_id = NULL WHERE sale_id = ? OR sale_id = ?").run(resolvedSaleId, saleId);
         } catch (e) {}
