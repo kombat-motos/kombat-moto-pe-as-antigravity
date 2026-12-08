@@ -682,6 +682,9 @@ export class FeesService {
   ): any {
     const existing = this.db.prepare(`SELECT * FROM card_transactions WHERE id = ?`).get(txId) as any;
     if (!existing) throw new FeesValidationError('Transação de cartão não encontrada.', 404, 'TX_NOT_FOUND');
+    if (String(existing.reconciliation_status || '').toUpperCase() === 'CANCELADO') {
+      throw new FeesValidationError('Não é permitido conciliar uma transação CANCELADA.', 409, 'TX_CANCELLED');
+    }
 
     const actualCents = toCents(actualReceivedAmount);
     const diff = Math.abs(actualCents - Number(existing.expected_net_cents));

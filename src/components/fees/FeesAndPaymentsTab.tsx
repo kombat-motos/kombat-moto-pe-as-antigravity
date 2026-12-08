@@ -103,6 +103,8 @@ export const FeesAndPaymentsTab: React.FC<FeesAndPaymentsTabProps> = ({ currentU
     }
   }, []);
 
+  const [statusFilter, setStatusFilter] = useState<'TODOS' | 'PENDENTE' | 'CONCILIADO' | 'DIVERGENTE' | 'CANCELADO'>('TODOS');
+
   useEffect(() => {
     loadAll();
   }, [loadAll]);
@@ -792,37 +794,60 @@ export const FeesAndPaymentsTab: React.FC<FeesAndPaymentsTabProps> = ({ currentU
             <div className="bg-zinc-900/70 border border-zinc-800 rounded-2xl p-4">
               <div className="text-xs text-zinc-400">Total Bruto em Cartões</div>
               <div className="text-xl font-black text-white mt-1">{fmtBRL(dashboard.summary.total_gross)}</div>
-              <div className="text-[11px] text-zinc-500">{dashboard.summary.total_count} transações</div>
+              <div className="text-[11px] text-zinc-300">{dashboard.summary.total_count} transações ativas</div>
             </div>
-            <div className="bg-zinc-900/70 border border-zinc-800 rounded-2xl p-4">
-              <div className="text-xs text-zinc-400">Taxas InfinitePay Previstas</div>
+            <div className="bg-zinc-900/80 border border-zinc-700 rounded-2xl p-4">
+              <div className="text-xs font-semibold text-zinc-300">Taxas InfinitePay Previstas</div>
               <div className="text-xl font-black text-amber-400 mt-1">{fmtBRL(dashboard.summary.total_expected_fee)}</div>
-              <div className="text-[11px] text-zinc-500">Absorvidas pela loja: {fmtBRL(dashboard.summary.total_absorbed_fee)}</div>
+              <div className="text-[11px] text-zinc-300">Absorvidas pela loja: {fmtBRL(dashboard.summary.total_absorbed_fee)}</div>
             </div>
-            <div className="bg-zinc-900/70 border border-zinc-800 rounded-2xl p-4">
-              <div className="text-xs text-zinc-400">Líquido Previsto da Loja</div>
+            <div className="bg-zinc-900/80 border border-zinc-700 rounded-2xl p-4">
+              <div className="text-xs font-semibold text-zinc-300">Líquido Previsto × Recebido</div>
               <div className="text-xl font-black text-emerald-400 mt-1">{fmtBRL(dashboard.summary.total_expected_net)}</div>
-              <div className="text-[11px] text-zinc-500">Acréscimos repassados: {fmtBRL(dashboard.summary.total_surcharge)}</div>
+              <div className="text-[11px] text-sky-300 font-semibold mt-0.5">
+                Efetivamente recebido: {fmtBRL(dashboard.summary.total_actual_received || 0)}
+              </div>
+              <div className="text-[11px] text-zinc-300">
+                Diferença: {fmtBRL((dashboard.summary.total_actual_received || 0) - (dashboard.summary.total_expected_net || 0))}
+              </div>
             </div>
-            <div className="bg-zinc-900/70 border border-zinc-800 rounded-2xl p-4">
-              <div className="text-xs text-zinc-400">Conciliação</div>
-              <div className="text-sm font-bold text-white mt-1.5 space-y-0.5">
+            <div className="bg-zinc-900/80 border border-zinc-700 rounded-2xl p-4">
+              <div className="text-xs font-semibold text-zinc-300">Conciliação</div>
+              <div className="text-xs font-bold text-white mt-1.5 space-y-0.5">
                 <div className="text-emerald-400">Conciliadas: {dashboard.summary.reconciled_count}</div>
-                <div className="text-zinc-300">Pendentes: {dashboard.summary.pending_count}</div>
+                <div className="text-zinc-200">Pendentes: {dashboard.summary.pending_count}</div>
                 <div className="text-red-400">Divergentes: {dashboard.summary.divergent_count}</div>
+                <div className="text-zinc-400">Canceladas: {dashboard.summary.cancelled_count || 0}</div>
               </div>
             </div>
           </div>
 
           {/* Transactions table */}
-          <div className="bg-zinc-900/70 border border-zinc-800 rounded-2xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-zinc-800 flex items-center justify-between">
-              <h4 className="font-bold text-white text-sm">Transações de Cartão & Conciliação InfinitePay</h4>
-              <span className="text-[11px] text-zinc-500">Recebimentos no cartão nunca entram como dinheiro físico em caixa</span>
+          <div className="bg-zinc-900/80 border border-zinc-700 rounded-2xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-zinc-800 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="font-bold text-white text-sm">Transações de Cartão & Conciliação InfinitePay</h4>
+                <span className="text-[11px] text-zinc-300">Recebimentos no cartão nunca entram como dinheiro físico em caixa</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(['TODOS', 'PENDENTE', 'CONCILIADO', 'DIVERGENTE', 'CANCELADO'] as const).map((st) => (
+                  <button
+                    key={st}
+                    onClick={() => setStatusFilter(st)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
+                      statusFilter === st
+                        ? 'bg-rose-600 text-white'
+                        : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
+                    }`}
+                  >
+                    {st === 'TODOS' ? 'Todas' : st === 'PENDENTE' ? 'Pendentes' : st === 'CONCILIADO' ? 'Conciliadas' : st === 'DIVERGENTE' ? 'Divergentes' : 'Canceladas'}
+                  </button>
+                ))}
+              </div>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
-                <thead className="bg-zinc-950 text-zinc-400 uppercase text-[11px]">
+                <thead className="bg-zinc-950 text-zinc-300 uppercase text-[11px]">
                   <tr>
                     <th className="px-4 py-3">Data</th>
                     <th className="px-4 py-3">Origem / Cliente</th>
@@ -835,29 +860,31 @@ export const FeesAndPaymentsTab: React.FC<FeesAndPaymentsTabProps> = ({ currentU
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-800">
-                  {dashboard.transactions.length === 0 ? (
+                  {dashboard.transactions.filter((tx: any) => statusFilter === 'TODOS' || tx.reconciliation_status === statusFilter).length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="px-4 py-8 text-center text-zinc-500">
-                        Nenhuma transação de cartão registrada ainda.
+                      <td colSpan={8} className="px-4 py-8 text-center text-zinc-300">
+                        Nenhuma transação de cartão encontrada para o filtro selecionado.
                       </td>
                     </tr>
                   ) : (
-                    dashboard.transactions.map((tx: any) => (
-                      <tr key={tx.id} className="hover:bg-zinc-800/30">
-                        <td className="px-4 py-2.5 text-zinc-300 whitespace-nowrap">
+                    dashboard.transactions
+                      .filter((tx: any) => statusFilter === 'TODOS' || tx.reconciliation_status === statusFilter)
+                      .map((tx: any) => (
+                      <tr key={tx.id} className={`hover:bg-zinc-800/30 ${tx.reconciliation_status === 'CANCELADO' ? 'opacity-70' : ''}`}>
+                        <td className="px-4 py-2.5 text-zinc-200 whitespace-nowrap">
                           {new Date(tx.created_at).toLocaleDateString('pt-BR')}
                         </td>
                         <td className="px-4 py-2.5">
                           <span className="font-bold text-white">{tx.origin_type}</span>
-                          {tx.customer_name && <div className="text-zinc-400">{tx.customer_name}</div>}
+                          {tx.customer_name && <div className="text-zinc-300">{tx.customer_name}</div>}
                         </td>
-                        <td className="px-4 py-2.5 text-zinc-300">
+                        <td className="px-4 py-2.5 text-zinc-200">
                           {tx.channel} • {tx.brand} • {tx.modality === 'DEBITO' ? 'Débito' : `${tx.installments}x`}
                         </td>
                         <td className="px-4 py-2.5 text-right font-bold text-white">
                           {fmtBRL(tx.gross_charged_cents / 100)}
                         </td>
-                        <td className="px-4 py-2.5 text-right text-amber-400">
+                        <td className="px-4 py-2.5 text-right text-amber-300 font-semibold">
                           {fmtBRL(tx.expected_fee_cents / 100)} ({tx.rate_percent}%)
                         </td>
                         <td className="px-4 py-2.5 text-right font-bold text-emerald-400">
@@ -866,16 +893,20 @@ export const FeesAndPaymentsTab: React.FC<FeesAndPaymentsTabProps> = ({ currentU
                         <td className="px-4 py-2.5 text-center">
                           <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                             tx.reconciliation_status === 'CONCILIADO'
-                              ? 'bg-emerald-500/20 text-emerald-400'
+                              ? 'bg-emerald-500/20 text-emerald-300'
                               : tx.reconciliation_status === 'DIVERGENTE'
-                                ? 'bg-red-500/20 text-red-400'
-                                : 'bg-zinc-700 text-zinc-300'
+                                ? 'bg-red-500/20 text-red-300'
+                                : tx.reconciliation_status === 'CANCELADO'
+                                  ? 'bg-zinc-800 text-zinc-300 border border-zinc-600'
+                                  : 'bg-amber-500/20 text-amber-300'
                           }`}>
                             {tx.reconciliation_status}
                           </span>
                         </td>
                         <td className="px-4 py-2.5 text-right">
-                          {reconcilingId === tx.id ? (
+                          {tx.reconciliation_status === 'CANCELADO' ? (
+                            <span className="text-[11px] text-zinc-400 font-semibold">Cancelada</span>
+                          ) : reconcilingId === tx.id ? (
                             <div className="inline-flex items-center gap-1">
                               <input
                                 type="text"
