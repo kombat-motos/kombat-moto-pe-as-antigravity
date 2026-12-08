@@ -3187,10 +3187,23 @@ async function startServer() {
     try {
       const saveTx = db.transaction(() => {
         let productId = product.id ? parseInt(product.id) : null;
-        const finalImg1 = sanitizeProductImage(product.image_url);
-        const finalImg2 = sanitizeProductImage(product.image_url2);
-        const finalImg3 = sanitizeProductImage(product.image_url3);
-        const finalImg4 = sanitizeProductImage(product.image_url4);
+        const existingProd = productId
+          ? (db.prepare("SELECT * FROM products WHERE id = ? AND user_id = ?").get(productId, userId) as any)
+          : null;
+
+        // Regra v0.4.8: na edição, preserva fotografias existentes quando o campo vier omitido/null sem remoção explícita
+        const resolveImg = (incoming: any, existing: any, explicitRemove?: boolean) => {
+          if (explicitRemove) return null;
+          if (incoming === undefined || incoming === null || incoming === '') {
+            return existing ?? null;
+          }
+          return sanitizeProductImage(incoming);
+        };
+
+        const finalImg1 = resolveImg(product.image_url, existingProd?.image_url, Boolean(product.remove_image_1));
+        const finalImg2 = resolveImg(product.image_url2, existingProd?.image_url2, Boolean(product.remove_image_2));
+        const finalImg3 = resolveImg(product.image_url3, existingProd?.image_url3, Boolean(product.remove_image_3));
+        const finalImg4 = resolveImg(product.image_url4, existingProd?.image_url4, Boolean(product.remove_image_4));
 
         const hasVariants = (Array.isArray(variants) && variants.length > 0) ? 1 : (product.has_variants ? 1 : 0);
         
