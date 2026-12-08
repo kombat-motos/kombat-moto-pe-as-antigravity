@@ -3863,20 +3863,28 @@ async function startServer() {
           }
         }
 
-        // 3. Cancelar contas a receber / parcelas vinculadas a esta venda (soft-cancel preservando auditoria e sem falhar em FK)
+        // 3. Cancelar contas a receber / parcelas vinculadas a esta venda (soft-cancel atômico com schema real, sem catch silencioso)
         const cancelCreditIso = new Date().toISOString();
-        try {
-          db.prepare(`
-            UPDATE credit
-            SET status = 'Cancelado',
-                remaining_cents = 0,
-                updated_at = ?
-            WHERE (sale_id = ? OR sale_id = ?)
-              AND (status IS NULL OR status != 'Cancelado')
-          `).run(cancelCreditIso, resolvedSaleId, saleId);
-        } catch (creditCancelErr) {
-          console.warn("[CREDIT CANCEL WARN]", creditCancelErr);
-        }
+        db.prepare(`
+          UPDATE credit
+          SET status = 'Cancelado',
+              payment_status = 'CANCELADO',
+              due_status = 'CANCELADO',
+              balance_cents = 0,
+              cancelled_at = ?,
+              cancelled_by = ?,
+              cancel_reason = ?,
+              updated_at = ?
+          WHERE (sale_id = ? OR sale_id = ?)
+            AND (status IS NULL OR status != 'Cancelado')
+        `).run(
+          cancelCreditIso,
+          currentUserId,
+          String(reason || 'Cancelamento de venda'),
+          cancelCreditIso,
+          resolvedSaleId,
+          saleId
+        );
         try {
           db.prepare("UPDATE agendamentos SET sale_id = NULL WHERE sale_id = ? OR sale_id = ?").run(resolvedSaleId, saleId);
         } catch (e) {}
