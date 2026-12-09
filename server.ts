@@ -3320,24 +3320,54 @@ async function startServer() {
 
         const hasVariants = (Array.isArray(variants) && variants.length > 0) ? 1 : (product.has_variants ? 1 : 0);
         
-        // Se tem variações, o estoque do produto pai é a soma das variações
-        // Proteção contra alterações simultâneas de estoque (v0.4.22):
+        // Proteção contra alterações simultâneas de estoque (v0.4.23 — simples, variações e parâmetro ausente)
         let computedStock = Number(product.stock) || 0;
-        if (hasVariants === 0 && existingProd && product.expected_stock !== undefined && product.expected_stock !== null) {
-          const expectedStk = Number(product.expected_stock);
+        if (hasVariants === 0 && existingProd) {
           const dbStk = Number(existingProd.stock || 0);
-          if (computedStock === expectedStk) {
-            // Operador editou apenas preço/nome/foto: preserva estoque vivo do banco (evita sobrescrever venda concorrente)
+          if (product.expected_stock !== undefined && product.expected_stock !== null) {
+            const expectedStk = Number(product.expected_stock);
+            if (computedStock === expectedStk) {
+              // Operador editou apenas preço/nome/foto: preserva estoque vivo do banco
+              computedStock = dbStk;
+            } else if (dbStk !== expectedStk) {
+              const e: any = new Error(
+                `Conflito de concorrência no estoque: o produto #${existingProd.id} mudou de ${expectedStk} para ${dbStk} un. durante a edição. Atualize os dados antes de salvar.`
+              );
+              e.statusCode = 409;
+              throw e;
+            }
+          } else if (isMobileClient) {
+            // Edição Mobile sem expected_stock nunca pode sobrescrever silenciosamente o estoque vivo do banco
             computedStock = dbStk;
-          } else if (dbStk !== expectedStk) {
-            const e: any = new Error(
-              `Conflito de concorrência no estoque: o produto #${existingProd.id} mudou de ${expectedStk} para ${dbStk} un. durante a edição. Atualize os dados antes de salvar.`
-            );
-            e.statusCode = 409;
-            throw e;
           }
         }
         if (hasVariants === 1 && Array.isArray(variants)) {
+          for (const v of variants) {
+            const vId = v.id ? parseInt(v.id) : null;
+            if (vId && productId) {
+              const existingVar = db.prepare(
+                "SELECT id, stock FROM product_variants WHERE id = ? AND product_id = ?"
+              ).get(vId, productId) as any;
+              if (existingVar) {
+                const dbVarStk = Number(existingVar.stock || 0);
+                const incomingVarStk = Number(v.stock) || 0;
+                if (v.expected_stock !== undefined && v.expected_stock !== null) {
+                  const expVarStk = Number(v.expected_stock);
+                  if (incomingVarStk === expVarStk) {
+                    v.stock = dbVarStk;
+                  } else if (dbVarStk !== expVarStk) {
+                    const e: any = new Error(
+                      `Conflito de concorrência na variação #${existingVar.id}: o estoque mudou de ${expVarStk} para ${dbVarStk} un. durante a edição. Atualize os dados antes de salvar.`
+                    );
+                    e.statusCode = 409;
+                    throw e;
+                  }
+                } else if (isMobileClient) {
+                  v.stock = dbVarStk;
+                }
+              }
+            }
+          }
           computedStock = variants.reduce((acc: number, v: any) => acc + (Number(v.stock) || 0), 0);
         }
 
