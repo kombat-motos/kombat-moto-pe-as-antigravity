@@ -1627,18 +1627,25 @@ async function startServer() {
   };
 
   // Garantir Usuário Administrador no Banco com Integridade e Segurança
+  // Em bancos já existentes (totalUsers > 0), nenhuma senha é alterada.
+  // Em bancos novos/vazios, exige ADMIN_INITIAL_PASSWORD com no mínimo 12 caracteres (sem senha padrão).
   try {
     const totalUsers = (db.prepare("SELECT COUNT(*) as count FROM users").get() as any)?.count || 0;
     const activeAdmins = (db.prepare("SELECT COUNT(*) as count FROM users WHERE role = 'ADMIN' AND active = 1").get() as any)?.count || 0;
 
     if (totalUsers === 0) {
-      // Se a base estiver limpa/nova, inicializa a conta administradora de bootstrap
-      const hashedPassword = bcrypt.hashSync("admin123", 10);
+      const initialPassword = String(process.env.ADMIN_INITIAL_PASSWORD || "").trim();
+      if (initialPassword.length < 12) {
+        throw new Error(
+          "Inicialização bloqueada por segurança: defina a variável de ambiente ADMIN_INITIAL_PASSWORD com no mínimo 12 caracteres para criar o administrador inicial."
+        );
+      }
+      const hashedPassword = bcrypt.hashSync(initialPassword, 12);
       db.prepare(`
         INSERT INTO users (id, name, username, password, role, active, session_version)
         VALUES (1, 'Administrador Geral', 'admin', ?, 'ADMIN', 1, 1)
       `).run(hashedPassword);
-      console.log("[AUTH] Administrador inicial bootstrap criado: admin / admin123 (Role: ADMIN)");
+      console.log("[AUTH] Administrador inicial (admin) criado com segurança via ADMIN_INITIAL_PASSWORD. Remova a variável após o primeiro acesso.");
     } else if (activeAdmins === 0) {
       // Preserva integridade: se não há administradores ativos, assegura o primeiro usuário como ADMIN sem tocar em sua senha
       const firstUser = db.prepare("SELECT id, username FROM users ORDER BY id ASC LIMIT 1").get() as any;
@@ -1649,6 +1656,7 @@ async function startServer() {
     }
   } catch (e) {
     console.error("[AUTH] Erro ao assegurar integridade do administrador:", e);
+    throw e;
   }
 
   // Middleware de Autenticação Estrita JWT (SEM BYPASS ANÔNIMO)
@@ -3179,10 +3187,23 @@ async function startServer() {
     try {
       const saveTx = db.transaction(() => {
         let productId = product.id ? parseInt(product.id) : null;
-        const finalImg1 = sanitizeProductImage(product.image_url);
-        const finalImg2 = sanitizeProductImage(product.image_url2);
-        const finalImg3 = sanitizeProductImage(product.image_url3);
-        const finalImg4 = sanitizeProductImage(product.image_url4);
+        const existingProd = productId
+          ? (db.prepare("SELECT * FROM products WHERE id = ? AND user_id = ?").get(productId, userId) as any)
+          : null;
+
+        // Regra v0.4.8: na edição, preserva fotografias existentes quando o campo vier omitido/null sem remoção explícita
+        const resolveImg = (incoming: any, existing: any, explicitRemove?: boolean) => {
+          if (explicitRemove) return null;
+          if (incoming === undefined || incoming === null || incoming === '') {
+            return existing ?? null;
+          }
+          return sanitizeProductImage(incoming);
+        };
+
+        const finalImg1 = resolveImg(product.image_url, existingProd?.image_url, Boolean(product.remove_image_1));
+        const finalImg2 = resolveImg(product.image_url2, existingProd?.image_url2, Boolean(product.remove_image_2));
+        const finalImg3 = resolveImg(product.image_url3, existingProd?.image_url3, Boolean(product.remove_image_3));
+        const finalImg4 = resolveImg(product.image_url4, existingProd?.image_url4, Boolean(product.remove_image_4));
 
         const hasVariants = (Array.isArray(variants) && variants.length > 0) ? 1 : (product.has_variants ? 1 : 0);
         
@@ -3507,6 +3528,27 @@ async function startServer() {
         }
       }
       
+      // 1.7 Register InfinitePay Card Transaction in reconciliation ledger (atomic, backend-calculated, idempotent)
+      feesService.recordSaleCardTransactionIfNeeded({
+        saleId: id,
+        osId: req.body.os_id ? parseInt(req.body.os_id) : null,
+        saleType: type,
+        paymentMethod: payment_method,
+        paymentStatus: payment_status,
+        customerId: safeCustId,
+        customerName: customer_name || 'Consumidor',
+        totalReais: safeTotal,
+        originalAmountReais: req.body.original_amount !== undefined && req.body.original_amount !== null ? parseFloat(req.body.original_amount) : null,
+        channel: req.body.card_channel || null,
+        brand: req.body.card_brand || null,
+        modality: req.body.card_modality || req.body.modality || null,
+        installments: req.body.installments ? parseInt(req.body.installments) : 1,
+        passThrough: req.body.pass_through !== undefined ? Boolean(req.body.pass_through) : true,
+        absorbReason: req.body.absorb_reason || null,
+        nsuCode: req.body.nsu_code || null,
+        createdBy: req.user?.name || req.user?.username || 'Operador'
+      });
+
       // 2. Insert Items & Update Stock (suporta Variações e Produtos Simples)
       const insertItem = db.prepare("INSERT INTO sale_items (sale_id, product_id, description, quantity, price, type, variant_id, variant_description) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
       const updateStock = db.prepare("UPDATE products SET stock = stock - ? WHERE id = ?");
@@ -3527,12 +3569,15 @@ async function startServer() {
           insertItem.run(id, safeProdId, item.description, safeQty, safePrice, item.type || 'Peça', safeVariantId, variantDesc);
 
           if (safeProdId && (item.type === 'Peça' || !item.type)) {
-            // Se possui variação específica
             if (safeVariantId) {
+              // Baixa EXCLUSIVAMENTE na variação vendida e sincroniza o estoque total agregado pela soma exata
               updateVariantStock.run(safeQty, safeVariantId);
+              const sumRow = db.prepare("SELECT COALESCE(SUM(stock), 0) as total FROM product_variants WHERE product_id = ?").get(safeProdId) as any;
+              db.prepare("UPDATE products SET stock = ? WHERE id = ?").run(Number(sumRow?.total || 0), safeProdId);
+            } else {
+              // Produto simples: baixa direta no produto
+              updateStock.run(safeQty, safeProdId);
             }
-            // Atualiza o estoque geral do produto pai
-            updateStock.run(safeQty, safeProdId);
 
             // Registra movimento de auditoria de estoque
             try {
@@ -3611,6 +3656,61 @@ async function startServer() {
         saleType: existingSaleRow?.type || 'Balcão',
         installments: parseInt(req.body.installments) || 1
       });
+
+      // 1.6 Sync Cash Flow entry on Sale/OS edit or payment (garante valor integral: peças + mão de obra + descontos)
+      if (payment_status === 'Pago' && payment_method !== 'Fiado' && safeChargeType !== 'credito_30_dias' && safeTotal > 0) {
+        try {
+          const effectiveCashAmount = safePaidTotal > 0 ? safePaidTotal : safeTotal;
+          const normMethod = normalizePaymentMethod(payment_method);
+          const existingCash = db.prepare("SELECT id FROM cash_transactions WHERE sale_id = ? AND type = 'Entrada' AND category = 'VENDA_A_VISTA'").get(req.params.id) as any;
+          const descCash = `Venda #${String(req.params.id).substring(0, 8).toUpperCase()} - ${customer_name || 'Consumidor'} (${normMethod})`;
+          if (existingCash) {
+            db.prepare(`
+              UPDATE cash_transactions
+              SET amount = ?, payment_method = ?, description = ?
+              WHERE id = ?
+            `).run(effectiveCashAmount, normMethod, descCash, existingCash.id);
+          } else {
+            const openSession = db.prepare("SELECT id FROM cash_sessions WHERE status = 'Aberto' ORDER BY opened_at DESC LIMIT 1").get() as any;
+            db.prepare(`
+              INSERT INTO cash_transactions (user_id, session_id, type, amount, description, created_at, payment_method, category, sale_id, operator_name)
+              VALUES (?, ?, 'Entrada', ?, ?, ?, ?, 'VENDA_A_VISTA', ?, ?)
+            `).run(
+              req.user!.id,
+              openSession ? openSession.id : null,
+              effectiveCashAmount,
+              descCash,
+              paid_date || existingSaleRow?.date || new Date().toISOString(),
+              normMethod,
+              req.params.id,
+              req.user?.name || req.user?.username || 'Operador'
+            );
+          }
+        } catch (cashSyncErr) {
+          console.warn('[CASH SALE SYNC WARN]', cashSyncErr);
+        }
+      }
+
+      // 1.7 Register InfinitePay Card Transaction on Sale/OS edit/payment (atomic, idempotent)
+      feesService.recordSaleCardTransactionIfNeeded({
+        saleId: req.params.id,
+        osId: req.body.os_id ? parseInt(req.body.os_id) : null,
+        saleType: existingSaleRow?.type || 'Balcão',
+        paymentMethod: payment_method,
+        paymentStatus: payment_status,
+        customerId: safeCustId,
+        customerName: customer_name || 'Consumidor',
+        totalReais: safePaidTotal > 0 ? safePaidTotal : safeTotal,
+        originalAmountReais: req.body.original_amount !== undefined && req.body.original_amount !== null ? parseFloat(req.body.original_amount) : null,
+        channel: req.body.card_channel || null,
+        brand: req.body.card_brand || null,
+        modality: req.body.card_modality || req.body.modality || null,
+        installments: req.body.installments ? parseInt(req.body.installments) : 1,
+        passThrough: req.body.pass_through !== undefined ? Boolean(req.body.pass_through) : true,
+        absorbReason: req.body.absorb_reason || null,
+        nsuCode: req.body.nsu_code || null,
+        createdBy: req.user?.name || req.user?.username || 'Operador'
+      });
       
       // 2. Reversal logic for stock ONLY if items/sale_items provided
       const itemsToUpdate = Array.isArray(sale_items) ? sale_items : (Array.isArray(req.body.items) ? req.body.items : null);
@@ -3624,8 +3724,9 @@ async function startServer() {
             const qty = Number(item.quantity) || 0;
             if (item.variant_id) {
               updateVariantStockAdd.run(qty, item.variant_id);
+            } else {
+              updateStockAdd.run(qty, item.product_id);
             }
-            updateStockAdd.run(qty, item.product_id);
           }
         }
 
@@ -3646,8 +3747,9 @@ async function startServer() {
           if (safeProdId && (item.type === 'Peça' || !item.type)) {
             if (safeVariantId) {
               updateVariantStockSub.run(safeQty, safeVariantId);
+            } else {
+              updateStockSub.run(safeQty, safeProdId);
             }
-            updateStockSub.run(safeQty, safeProdId);
           }
         }
       }
@@ -3726,8 +3828,11 @@ async function startServer() {
                 const qty = Number(item.quantity) || 0;
                 if (item.variant_id) {
                   updateVariantStock.run(qty, item.variant_id);
+                  const sumRow = db.prepare("SELECT COALESCE(SUM(stock), 0) as total FROM product_variants WHERE product_id = ?").get(item.product_id) as any;
+                  db.prepare("UPDATE products SET stock = ? WHERE id = ?").run(Number(sumRow?.total || 0), item.product_id);
+                } else {
+                  updateStock.run(qty, item.product_id);
                 }
-                updateStock.run(qty, item.product_id);
                 try {
                   insertRevertMov.run(currentUserId, item.product_id, item.variant_id || null, qty, resolvedSaleId, currentUsername);
                 } catch (e) {}
@@ -3737,33 +3842,107 @@ async function startServer() {
             }
           }
 
-          // 2. Estorno financeiro de caixa caso haja valor pago
+          // 2. Estorno financeiro de caixa na MESMA modalidade de pagamento original (idempotente, sem fallback para Dinheiro)
           const paidAmount = Number(sale.paid_total || 0) || (sale.payment_status === 'Pago' ? Number(sale.total || 0) : 0);
-          if (paidAmount > 0) {
-            try {
+          try {
+            const alreadyReversed = db.prepare(
+              "SELECT id FROM cash_transactions WHERE sale_id = ? AND type = 'Saída' AND category = 'ESTORNO_VENDA'"
+            ).get(resolvedSaleId);
+            if (!alreadyReversed) {
               const openSession = db.prepare("SELECT id FROM cash_sessions WHERE status = 'Aberto' AND user_id = ? ORDER BY opened_at DESC LIMIT 1").get(currentUserId) as any;
-              db.prepare(`
-                INSERT INTO cash_transactions (user_id, session_id, type, amount, description, created_at)
-                VALUES (?, ?, 'Saída', ?, ?, CURRENT_TIMESTAMP)
-              `).run(
-                currentUserId,
-                openSession ? openSession.id : null,
-                paidAmount,
-                `[ESTORNO AUTOMÁTICO] Exclusão da Venda #${resolvedSaleId}`
-              );
-            } catch (cashErr) {
-              console.warn("[CASH REVERT WARN]", cashErr);
+              const origEntries = db.prepare(
+                "SELECT id, amount, payment_method FROM cash_transactions WHERE sale_id = ? AND type = 'Entrada'"
+              ).all(resolvedSaleId) as any[];
+              const nowCashIso = new Date().toISOString();
+
+              if (origEntries.length > 0) {
+                for (const orig of origEntries) {
+                  const origAmt = Number(orig.amount || 0);
+                  if (origAmt <= 0) continue;
+                  // Evita estorno duplicado caso este lançamento específico já tenha sido estornado individualmente
+                  const origAlreadyReversed = db.prepare(
+                    "SELECT id FROM cash_transactions WHERE reversed_from_id = ? AND type = 'Saída'"
+                  ).get(orig.id);
+                  if (origAlreadyReversed) continue;
+                  const origMethod = orig.payment_method
+                    ? normalizePaymentMethod(orig.payment_method)
+                    : (sale.payment_method ? normalizePaymentMethod(sale.payment_method) : null);
+                  if (!origMethod) continue;
+                  db.prepare(`
+                    INSERT INTO cash_transactions (user_id, session_id, type, amount, description, created_at, payment_method, category, sale_id, reversed_from_id, operator_name)
+                    VALUES (?, ?, 'Saída', ?, ?, ?, ?, 'ESTORNO_VENDA', ?, ?, ?)
+                  `).run(
+                    currentUserId,
+                    openSession ? openSession.id : null,
+                    origAmt,
+                    `[ESTORNO AUTOMÁTICO] Exclusão da Venda #${resolvedSaleId} (${origMethod})`,
+                    nowCashIso,
+                    origMethod,
+                    resolvedSaleId,
+                    orig.id,
+                    req.user?.name || req.user?.username || 'Operador'
+                  );
+                }
+              } else if (paidAmount > 0 && sale.payment_method && sale.payment_method !== 'Fiado') {
+                const origMethod = normalizePaymentMethod(sale.payment_method);
+                db.prepare(`
+                  INSERT INTO cash_transactions (user_id, session_id, type, amount, description, created_at, payment_method, category, sale_id, operator_name)
+                  VALUES (?, ?, 'Saída', ?, ?, ?, ?, 'ESTORNO_VENDA', ?, ?)
+                `).run(
+                  currentUserId,
+                  openSession ? openSession.id : null,
+                  paidAmount,
+                  `[ESTORNO AUTOMÁTICO] Exclusão da Venda #${resolvedSaleId} (${origMethod})`,
+                  nowCashIso,
+                  origMethod,
+                  resolvedSaleId,
+                  req.user?.name || req.user?.username || 'Operador'
+                );
+              }
             }
+          } catch (cashErr) {
+            console.warn("[CASH REVERT WARN]", cashErr);
           }
         }
 
-        // 3. Remover crédito, histórico de cobrança e desvincular agendamento
-        try {
-          db.prepare("DELETE FROM collection_history WHERE credit_id IN (SELECT id FROM credit WHERE sale_id = ? OR sale_id = ?)").run(resolvedSaleId, saleId);
-        } catch (e) {}
-        try {
-          db.prepare("DELETE FROM credit WHERE sale_id = ? OR sale_id = ?").run(resolvedSaleId, saleId);
-        } catch (e) {}
+        // 3. Cancelar contas a receber / parcelas vinculadas a esta venda (soft-cancel atômico com schema real, sem catch silencioso)
+        const cancelCreditIso = new Date().toISOString();
+        db.prepare(`
+          UPDATE credit
+          SET status = 'Cancelado',
+              payment_status = 'CANCELADO',
+              due_status = 'CANCELADO',
+              balance_cents = 0,
+              cancelled_at = ?,
+              cancelled_by = ?,
+              cancel_reason = ?,
+              updated_at = ?
+          WHERE (sale_id = ? OR sale_id = ?)
+            AND (status IS NULL OR status != 'Cancelado')
+        `).run(
+          cancelCreditIso,
+          currentUserId,
+          String(reason || 'Cancelamento de venda'),
+          cancelCreditIso,
+          resolvedSaleId,
+          saleId
+        );
+        // 3.1 Cancelar transação InfinitePay vinculada a esta venda (preservando auditoria)
+        feesService.cancelCardTransactionsBySaleId(
+          resolvedSaleId,
+          req.user?.name || req.user?.username || 'Operador',
+          String(reason || 'Cancelamento de venda')
+        );
+        // 3.2 Cancelar Ordem de Serviço vinculada em servicos_oficina (evita O.S. órfã ativa após exclusão da venda)
+        db.prepare(`
+          UPDATE servicos_oficina
+          SET status = 'Cancelado',
+              cancelled_at = ?,
+              cancelled_by = ?,
+              cancel_reason = ?
+          WHERE (sale_id = ? OR sale_id = ?)
+            AND (status IS NULL OR status != 'Cancelado')
+        `).run(cancelCreditIso, currentUserId, String(reason || 'Cancelamento de venda'), resolvedSaleId, saleId);
         try {
           db.prepare("UPDATE agendamentos SET sale_id = NULL WHERE sale_id = ? OR sale_id = ?").run(resolvedSaleId, saleId);
         } catch (e) {}
@@ -4952,14 +5131,26 @@ async function startServer() {
           });
         }
 
-        // 5. Insert into servico_pecas
+        // 5. Insert into servico_pecas + baixa de estoque (mesma regra do PDV: variação ou produto simples)
         const insertPeca = db.prepare(`
-          INSERT INTO servico_pecas (servico_id, product_id, description, quantity, price)
-          VALUES (?, ?, ?, ?, ?)
+          INSERT INTO servico_pecas (servico_id, product_id, variant_id, description, quantity, price)
+          VALUES (?, ?, ?, ?, ?, ?)
         `);
+        const updateProdStockSub = db.prepare("UPDATE products SET stock = stock - ? WHERE id = ?");
+        const updateVarStockSub = db.prepare("UPDATE product_variants SET stock = stock - ? WHERE id = ?");
         if (Array.isArray(items)) {
           for (const item of items) {
-            insertPeca.run(servicoId, item.product_id, item.description, item.quantity, item.price || item.unit_value);
+            const safeQty = Number(item.quantity) || 0;
+            const safeProdId = item.product_id ? Number(item.product_id) : null;
+            const safeVarId = item.variant_id ? Number(item.variant_id) : null;
+            insertPeca.run(servicoId, safeProdId, safeVarId, item.description, safeQty, item.price || item.unit_value);
+            if (safeProdId && safeQty > 0) {
+              if (safeVarId) {
+                updateVarStockSub.run(safeQty, safeVarId);
+              } else {
+                updateProdStockSub.run(safeQty, safeProdId);
+              }
+            }
           }
         }
         return servicoId;
@@ -4985,15 +5176,36 @@ async function startServer() {
           WHERE id = ? AND user_id = ?
         `).run(cliente_id, customer_name, whatsapp, motorcycle_details, motorcycle_year, motorcycle_plate, service_requested, mechanic_id, mechanic_name, status, entry_date, delivery_forecast, labor_value || 0, parts_value || 0, total_value, observacoes, servicoId, userId);
 
-        // Re-create parts
+        // Reverter estoque dos itens antigos antes de regravar
+        const oldPecas = db.prepare("SELECT * FROM servico_pecas WHERE servico_id = ?").all(servicoId) as any[];
+        const updateProdStockAdd = db.prepare("UPDATE products SET stock = stock + ? WHERE id = ?");
+        const updateVarStockAdd = db.prepare("UPDATE product_variants SET stock = stock + ? WHERE id = ?");
+        for (const op of oldPecas) {
+          const oldQty = Number(op.quantity) || 0;
+          if (op.product_id && oldQty > 0) {
+            if (op.variant_id) updateVarStockAdd.run(oldQty, op.variant_id);
+            else updateProdStockAdd.run(oldQty, op.product_id);
+          }
+        }
+
+        // Re-create parts + baixa dos novos itens
         db.prepare("DELETE FROM servico_pecas WHERE servico_id = ?").run(servicoId);
         const insertPeca = db.prepare(`
-          INSERT INTO servico_pecas (servico_id, product_id, description, quantity, price)
-          VALUES (?, ?, ?, ?, ?)
+          INSERT INTO servico_pecas (servico_id, product_id, variant_id, description, quantity, price)
+          VALUES (?, ?, ?, ?, ?, ?)
         `);
+        const updateProdStockSub = db.prepare("UPDATE products SET stock = stock - ? WHERE id = ?");
+        const updateVarStockSub = db.prepare("UPDATE product_variants SET stock = stock - ? WHERE id = ?");
         if (Array.isArray(items)) {
           for (const item of items) {
-            insertPeca.run(servicoId, item.product_id, item.description, item.quantity, item.price || item.unit_value);
+            const safeQty = Number(item.quantity) || 0;
+            const safeProdId = item.product_id ? Number(item.product_id) : null;
+            const safeVarId = item.variant_id ? Number(item.variant_id) : null;
+            insertPeca.run(servicoId, safeProdId, safeVarId, item.description, safeQty, item.price || item.unit_value);
+            if (safeProdId && safeQty > 0) {
+              if (safeVarId) updateVarStockSub.run(safeQty, safeVarId);
+              else updateProdStockSub.run(safeQty, safeProdId);
+            }
           }
         }
       });
@@ -5028,17 +5240,29 @@ async function startServer() {
 
     try {
       const cancelTx = db.transaction(() => {
-        // 1. Reverter peças de volta ao estoque
+        // 1. Reverter peças de volta ao estoque (variação se variant_id, senão produto principal)
         const pecas = db.prepare("SELECT * FROM servico_pecas WHERE servico_id = ?").all(servicoId) as any[];
         const updateStock = db.prepare("UPDATE products SET stock = stock + ? WHERE id = ?");
+        const updateVarStock = db.prepare("UPDATE product_variants SET stock = stock + ? WHERE id = ?");
         for (const p of pecas) {
           if (p.product_id) {
-            updateStock.run(p.quantity, p.product_id);
+            const qty = Number(p.quantity) || 0;
+            if (p.variant_id) {
+              updateVarStock.run(qty, p.variant_id);
+            } else {
+              updateStock.run(qty, p.product_id);
+            }
           }
         }
 
         // 2. Cancelar créditos vinculados a esta OS
         db.prepare("UPDATE credit SET status = 'Cancelado' WHERE os_id = ?").run(servicoId);
+        // 2.1 Cancelar transações InfinitePay vinculadas a esta OS (por os_id e sale_id, preservando auditoria)
+        const osCancelActor = req.user?.name || req.user?.username || 'Operador';
+        feesService.cancelCardTransactionsByOsId(servicoId, osCancelActor, String(reason));
+        if (servico.sale_id) {
+          feesService.cancelCardTransactionsBySaleId(servico.sale_id, osCancelActor, String(reason));
+        }
 
         // 3. Soft-delete da OS
         const nowIso = new Date().toISOString();
@@ -7570,12 +7794,18 @@ Não execute ações sozinho. Apenas sugira próximos passos.`;
     });
   });
 
-  // Seed data if empty
+  // Seed inicial seguro: exige ADMIN_INITIAL_PASSWORD caso nenhum usuário exista
   const userCount = db.prepare("SELECT COUNT(*) as count FROM users").get() as any;
   if (userCount.count === 0) {
-    const hashedPassword = bcrypt.hashSync("admin123", 10);
-    const adminId = db.prepare("INSERT INTO users (username, password) VALUES (?, ?)").run("admin", hashedPassword).lastInsertRowid;
-    console.log("Admin user created: admin / admin123");
+    const initialPassword = String(process.env.ADMIN_INITIAL_PASSWORD || "").trim();
+    if (initialPassword.length < 12) {
+      throw new Error(
+        "Inicialização bloqueada por segurança: defina ADMIN_INITIAL_PASSWORD com no mínimo 12 caracteres."
+      );
+    }
+    const hashedPassword = bcrypt.hashSync(initialPassword, 12);
+    db.prepare("INSERT INTO users (username, password, role, active, session_version) VALUES (?, ?, 'ADMIN', 1, 1)").run("admin", hashedPassword);
+    console.log("[AUTH] Administrador inicial criado via ADMIN_INITIAL_PASSWORD.");
   }
 
   // Vite middleware for development

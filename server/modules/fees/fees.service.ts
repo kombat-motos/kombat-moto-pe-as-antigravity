@@ -549,6 +549,165 @@ export class FeesService {
   }
 
   /**
+   * Integração atômica PDV / O.S. -> card_transactions (cálculo oficial no backend em centavos, idempotente).
+   */
+  recordSaleCardTransactionIfNeeded(params: {
+    saleId: string | number;
+    osId?: number | null;
+    saleType?: string | null;
+    paymentMethod?: string | null;
+    paymentStatus?: string | null;
+    customerId?: number | null;
+    customerName?: string | null;
+    totalReais: number;
+    originalAmountReais?: number | null;
+    channel?: string | null;
+    brand?: string | null;
+    modality?: string | null;
+    installments?: number | null;
+    passThrough?: boolean | null;
+    absorbReason?: string | null;
+    nsuCode?: string | null;
+    createdBy?: string | null;
+  }): number | null {
+    if (params.paymentStatus !== 'Pago') return null;
+    const pm = String(params.paymentMethod || '').trim().toLowerCase();
+    const isExplicitCredit = pm.includes('crédito') || pm.includes('credito');
+    const isExplicitDebit = pm.includes('débito') || pm.includes('debito');
+    const isGenericCard = pm.includes('cartão') || pm.includes('cartao');
+    if (!isExplicitCredit && !isExplicitDebit && !isGenericCard) return null;
+    if (!Number.isFinite(params.totalReais) || params.totalReais <= 0) return null;
+
+    // Prioriza modalidade explicitamente informada; nunca assume crédito para 'Cartão' genérico sem modalidade
+    const rawMod = String(params.modality || '').trim().toUpperCase();
+    let modality: 'CREDITO' | 'DEBITO';
+    if (rawMod === 'DEBITO' || rawMod === 'DÉBITO') {
+      modality = 'DEBITO';
+    } else if (rawMod === 'CREDITO' || rawMod === 'CRÉDITO') {
+      modality = 'CREDITO';
+    } else if (isExplicitDebit) {
+      modality = 'DEBITO';
+    } else if (isExplicitCredit) {
+      modality = 'CREDITO';
+    } else {
+      throw new FeesValidationError(
+        'Modalidade do cartão (CREDITO ou DEBITO) obrigatória para pagamentos em cartão.',
+        400,
+        'CARD_MODALITY_REQUIRED'
+      );
+    }
+
+    // Idempotência: evita duplicidade para a mesma venda ativa
+    const existing = this.db.prepare(
+      `SELECT id FROM card_transactions WHERE sale_id = ? AND reconciliation_status != 'CANCELADO'`
+    ).get(params.saleId as any) as any;
+    if (existing) return Number(existing.id);
+
+    const channel = (params.channel || 'POS') as any;
+    const brand = (params.brand || 'Mastercard') as any;
+    const installments = modality === 'DEBITO' ? 1 : Math.max(1, Math.min(12, Number(params.installments) || 1));
+    const passThrough = params.passThrough !== undefined && params.passThrough !== null ? Boolean(params.passThrough) : true;
+    const grossCents = toCents(params.totalReais);
+    const hasOriginal = Boolean(params.originalAmountReais && params.originalAmountReais > 0);
+    const baseReais = hasOriginal ? Number(params.originalAmountReais) : params.totalReais;
+    const baseCents = toCents(baseReais);
+
+    const sim = this.simulate({
+      net_amount: baseReais,
+      channel,
+      brand,
+      modality,
+      installments,
+      pass_through: passThrough,
+    });
+
+    const ratePercent = Number(sim.rate_percent ?? 0);
+    const ruleVersion = Number(sim.rule_version ?? 1);
+    const finalGrossCents = hasOriginal && sim.available && sim.gross_total_cents > 0 ? sim.gross_total_cents : grossCents;
+    const finalFeeCents = hasOriginal && sim.available && sim.fee_cents > 0 ? sim.fee_cents : Math.round((finalGrossCents * ratePercent) / 100);
+    const finalNetCents = Math.max(0, finalGrossCents - finalFeeCents);
+    const finalOriginalCents = hasOriginal ? baseCents : (passThrough ? finalNetCents : finalGrossCents);
+    const finalSurchargeCents = Math.max(0, finalGrossCents - finalOriginalCents);
+
+    const originType = params.osId || String(params.saleType || '').toUpperCase().includes('OS') || String(params.saleType || '').toUpperCase().includes('OFICINA')
+      ? 'OS'
+      : 'PDV';
+
+    return this.recordCardTransaction({
+      origin_type: originType as any,
+      origin_id: params.osId || null,
+      sale_id: params.saleId as any,
+      os_id: params.osId || null,
+      customer_id: params.customerId || null,
+      customer_name: params.customerName || 'Consumidor',
+      operator_name: 'InfinitePay',
+      channel,
+      brand,
+      modality: modality as any,
+      installments,
+      pass_through: passThrough,
+      rate_percent: ratePercent,
+      rule_version: ruleVersion,
+      original_amount_cents: finalOriginalCents,
+      gross_charged_cents: finalGrossCents,
+      surcharge_cents: finalSurchargeCents,
+      expected_fee_cents: finalFeeCents,
+      expected_net_cents: finalNetCents,
+      absorb_reason: params.absorbReason || null,
+      nsu_code: params.nsuCode || null,
+      created_by: params.createdBy || 'Sistema',
+    });
+  }
+
+  /**
+   * Cancela atomicamente transações de cartão vinculadas a uma venda cancelada (preservando auditoria).
+   */
+  cancelCardTransactionsBySaleId(saleId: string | number, actor: string, reason: string): number {
+    const info = this.db.prepare(`
+      UPDATE card_transactions
+      SET reconciliation_status = 'CANCELADO',
+          reconciled_at = ?,
+          reconciled_by = ?,
+          reconciliation_note = ?
+      WHERE sale_id = ?
+        AND reconciliation_status != 'CANCELADO'
+    `).run(new Date().toISOString(), actor, reason || 'Cancelamento de venda', saleId as any);
+    return Number(info.changes || 0);
+  }
+
+  /**
+   * Cancela atomicamente transações de cartão vinculadas a uma Ordem de Serviço cancelada.
+   */
+  cancelCardTransactionsByOsId(osId: number, actor: string, reason: string): number {
+    const info = this.db.prepare(`
+      UPDATE card_transactions
+      SET reconciliation_status = 'CANCELADO',
+          reconciled_at = ?,
+          reconciled_by = ?,
+          reconciliation_note = ?
+      WHERE os_id = ?
+        AND reconciliation_status != 'CANCELADO'
+    `).run(new Date().toISOString(), actor, reason || 'Cancelamento de Ordem de Serviço', osId);
+    return Number(info.changes || 0);
+  }
+
+  /**
+   * Cancela atomicamente transações de cartão vinculadas a um recebimento estornado.
+   */
+  cancelCardTransactionsByPaymentId(paymentId: number, actor: string, reason: string): number {
+    const info = this.db.prepare(`
+      UPDATE card_transactions
+      SET reconciliation_status = 'CANCELADO',
+          reconciled_at = ?,
+          reconciled_by = ?,
+          reconciliation_note = ?
+      WHERE payment_id = ?
+        AND reconciliation_status != 'CANCELADO'
+    `).run(new Date().toISOString(), actor, reason || 'Estorno de recebimento', paymentId);
+    return Number(info.changes || 0);
+  }
+
+  /**
    * Reconcile a card transaction against actual InfinitePay deposit.
    */
   reconcileTransaction(
@@ -559,6 +718,9 @@ export class FeesService {
   ): any {
     const existing = this.db.prepare(`SELECT * FROM card_transactions WHERE id = ?`).get(txId) as any;
     if (!existing) throw new FeesValidationError('Transação de cartão não encontrada.', 404, 'TX_NOT_FOUND');
+    if (String(existing.reconciliation_status || '').toUpperCase() === 'CANCELADO') {
+      throw new FeesValidationError('Não é permitido conciliar uma transação CANCELADA.', 409, 'TX_CANCELLED');
+    }
 
     const actualCents = toCents(actualReceivedAmount);
     const diff = Math.abs(actualCents - Number(existing.expected_net_cents));
@@ -590,18 +752,21 @@ export class FeesService {
       params.push(filters.status);
     }
 
+    const activeFilter = `AND reconciliation_status != 'CANCELADO'`;
     const summary = this.db.prepare(`
       SELECT
-        COUNT(*) as total_count,
-        COALESCE(SUM(original_amount_cents), 0) as total_original_cents,
-        COALESCE(SUM(gross_charged_cents), 0) as total_gross_cents,
-        COALESCE(SUM(surcharge_cents), 0) as total_surcharge_cents,
-        COALESCE(SUM(expected_fee_cents), 0) as total_expected_fee_cents,
-        COALESCE(SUM(expected_net_cents), 0) as total_expected_net_cents,
-        COALESCE(SUM(CASE WHEN pass_through = 0 THEN expected_fee_cents ELSE 0 END), 0) as total_absorbed_fee_cents,
+        COALESCE(SUM(CASE WHEN reconciliation_status != 'CANCELADO' THEN 1 ELSE 0 END), 0) as total_count,
+        COALESCE(SUM(CASE WHEN reconciliation_status != 'CANCELADO' THEN original_amount_cents ELSE 0 END), 0) as total_original_cents,
+        COALESCE(SUM(CASE WHEN reconciliation_status != 'CANCELADO' THEN gross_charged_cents ELSE 0 END), 0) as total_gross_cents,
+        COALESCE(SUM(CASE WHEN reconciliation_status != 'CANCELADO' THEN surcharge_cents ELSE 0 END), 0) as total_surcharge_cents,
+        COALESCE(SUM(CASE WHEN reconciliation_status != 'CANCELADO' THEN expected_fee_cents ELSE 0 END), 0) as total_expected_fee_cents,
+        COALESCE(SUM(CASE WHEN reconciliation_status != 'CANCELADO' THEN expected_net_cents ELSE 0 END), 0) as total_expected_net_cents,
+        COALESCE(SUM(CASE WHEN reconciliation_status IN ('CONCILIADO', 'DIVERGENTE') AND actual_received_cents IS NOT NULL THEN actual_received_cents ELSE 0 END), 0) as total_actual_received_cents,
+        COALESCE(SUM(CASE WHEN reconciliation_status != 'CANCELADO' AND pass_through = 0 THEN expected_fee_cents ELSE 0 END), 0) as total_absorbed_fee_cents,
         COALESCE(SUM(CASE WHEN reconciliation_status = 'PENDENTE' THEN 1 ELSE 0 END), 0) as pending_count,
         COALESCE(SUM(CASE WHEN reconciliation_status = 'CONCILIADO' THEN 1 ELSE 0 END), 0) as reconciled_count,
-        COALESCE(SUM(CASE WHEN reconciliation_status = 'DIVERGENTE' THEN 1 ELSE 0 END), 0) as divergent_count
+        COALESCE(SUM(CASE WHEN reconciliation_status = 'DIVERGENTE' THEN 1 ELSE 0 END), 0) as divergent_count,
+        COALESCE(SUM(CASE WHEN reconciliation_status = 'CANCELADO' THEN 1 ELSE 0 END), 0) as cancelled_count
       FROM card_transactions ${where}
     `).get(...params) as any;
 
@@ -610,7 +775,7 @@ export class FeesService {
         COALESCE(SUM(gross_charged_cents), 0) as gross_cents,
         COALESCE(SUM(expected_fee_cents), 0) as fee_cents,
         COALESCE(SUM(expected_net_cents), 0) as net_cents
-      FROM card_transactions ${where}
+      FROM card_transactions ${where} ${activeFilter}
       GROUP BY channel
     `).all(...params);
 
@@ -619,7 +784,7 @@ export class FeesService {
         COALESCE(SUM(gross_charged_cents), 0) as gross_cents,
         COALESCE(SUM(expected_fee_cents), 0) as fee_cents,
         COALESCE(SUM(expected_net_cents), 0) as net_cents
-      FROM card_transactions ${where}
+      FROM card_transactions ${where} ${activeFilter}
       GROUP BY brand
     `).all(...params);
 
@@ -635,10 +800,12 @@ export class FeesService {
         total_surcharge: fromCents(Number(summary?.total_surcharge_cents || 0)),
         total_expected_fee: fromCents(Number(summary?.total_expected_fee_cents || 0)),
         total_expected_net: fromCents(Number(summary?.total_expected_net_cents || 0)),
+        total_actual_received: fromCents(Number(summary?.total_actual_received_cents || 0)),
         total_absorbed_fee: fromCents(Number(summary?.total_absorbed_fee_cents || 0)),
         pending_count: Number(summary?.pending_count || 0),
         reconciled_count: Number(summary?.reconciled_count || 0),
-        divergent_count: Number(summary?.divergent_count || 0)
+        divergent_count: Number(summary?.divergent_count || 0),
+        cancelled_count: Number(summary?.cancelled_count || 0)
       },
       by_channel: byChannel,
       by_brand: byBrand,

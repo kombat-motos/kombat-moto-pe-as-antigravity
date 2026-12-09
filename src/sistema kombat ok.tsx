@@ -2415,37 +2415,51 @@ export default function App() {
   };
 
   const handleSelectPdvVariant = (selected: any) => {
-    if (!productForVariantSelection) return;
-
     const variant = selected.variant || selected;
-    const qty = selected.quantity || 1;
-    const effectivePrice = selected.price !== undefined ? selected.price : (Number(variant.sale_price) || Number(productForVariantSelection.sale_price));
-    const fullDesc = selected.fullDescription || `${productForVariantSelection.description} (${selected.variantDescription || variant.sku})`;
-    const varDesc = selected.variantDescription || '';
+    const parentId = productForVariantSelection?.id ?? variant?.product_id;
+    console.log('[PDV_VARIANT_DEBUG] handleSelectPdvVariant', { parentId, variantId: variant?.id, sku: selected?.sku || variant?.sku });
+    if (!parentId || !variant) return;
 
-    const existing = pdvForm.items.find(i => i.variant_id === variant.id);
-    if (existing) {
-      setPdvForm({
-        ...pdvForm,
-        items: pdvForm.items.map(i => i.variant_id === variant.id ? { ...i, quantity: i.quantity + qty } : i)
-      });
-    } else {
-      setPdvForm({
-        ...pdvForm,
+    const qty = Math.max(1, Number(selected.quantity) || 1);
+    const effectivePrice =
+      selected.price !== undefined
+        ? Number(selected.price)
+        : Number(variant.sale_price) || Number(productForVariantSelection?.sale_price) || 0;
+    const varDesc = selected.variantDescription || variant.sku || 'Variação';
+    const fullDesc = selected.fullDescription || varDesc;
+
+    const isMainProductOption = Number(variant.id) === -1;
+    setPdvForm(prev => {
+      const existing = isMainProductOption
+        ? prev.items.find(i => i.product_id === parentId && !i.variant_id)
+        : prev.items.find(i => String(i.variant_id) === String(variant.id));
+      if (existing) {
+        return {
+          ...prev,
+          items: prev.items.map(i =>
+            (isMainProductOption ? (i.product_id === parentId && !i.variant_id) : String(i.variant_id) === String(variant.id))
+              ? { ...i, quantity: i.quantity + qty }
+              : i
+          )
+        };
+      }
+      return {
+        ...prev,
         items: [
-          ...pdvForm.items,
+          ...prev.items,
           {
-            product_id: productForVariantSelection.id,
-            variant_id: variant.id,
-            variant_description: varDesc,
-            sku: selected.sku || variant.sku || productForVariantSelection.sku || '',
-            description: fullDesc,
+            product_id: parentId,
+            ...(isMainProductOption ? {} : { variant_id: variant.id, variant_description: varDesc }),
+            sku: selected.sku || variant.sku || '',
+            barcode: selected.barcode || variant.barcode || '',
+            description: isMainProductOption ? (productForVariantSelection?.description || fullDesc) : fullDesc,
             quantity: qty,
             price: effectivePrice
           }
         ]
-      });
-    }
+      };
+    });
+
     setPdvSearchProduct('');
     setProductForVariantSelection(null);
     setIsVariantSelectorOpen(false);
@@ -3150,6 +3164,14 @@ export default function App() {
       }
     }
 
+    const osCardPayload = osForm.payment_method === 'Cartão' ? {
+      card_modality: (osForm as any).card_modality || 'CREDITO',
+      card_brand: (osForm as any).card_brand || 'Mastercard',
+      card_channel: (osForm as any).card_channel || 'POS',
+      pass_through: (osForm as any).pass_through !== undefined ? Boolean((osForm as any).pass_through) : true,
+      original_amount: totalBase,
+    } : {};
+
     try {
       setLoading(true);
       if (editingOS) {
@@ -3173,7 +3195,8 @@ export default function App() {
           motorcycle_id: motorcycle?.id,
           motorcycle_km: parseInt(osForm.km) || 0,
           charge_type: osForm.charge_type,
-          installments: osForm.installments
+          installments: osForm.installments,
+          ...osCardPayload
         });
       } else {
         await localApi.post('sales', {
@@ -3199,7 +3222,8 @@ export default function App() {
           motorcycle_id: motorcycle?.id,
           motorcycle_km: parseInt(osForm.km) || 0,
           charge_type: osForm.charge_type,
-          installments: osForm.installments
+          installments: osForm.installments,
+          ...osCardPayload
         });
       }
 
@@ -3495,23 +3519,6 @@ export default function App() {
             </div>
           </div>
         </Modal>
-
-        {saleToDelete && (
-          <ConfirmModal
-            isOpen={!!saleToDelete}
-            title="Excluir Venda do Sistema"
-            description={`Tem certeza que deseja excluir a venda #${saleToDelete.id} (${saleToDelete.customer_name || 'Cliente Balcão'}) no valor de ${formatBRL(saleToDelete.total)}?\n\nO estoque das peças será devolvido automaticamente e eventuais lançamentos no caixa ou no contas a receber (fiado) serão estornados.`}
-            confirmText="Sim, Excluir Venda"
-            cancelText="Cancelar"
-            isDestructive={true}
-            requireReason={false}
-            loading={isDeletingSale}
-            onConfirm={(reason) => handleConfirmDeleteSale(saleToDelete, reason)}
-            onClose={() => {
-              if (!isDeletingSale) setSaleToDelete(null);
-            }}
-          />
-        )}
       </>
     );
   };
@@ -11981,6 +11988,23 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
             </form>
           </div>
         </div>
+      )}
+
+      {saleToDelete && (
+        <ConfirmModal
+          isOpen={!!saleToDelete}
+          title={saleToDelete.type === 'Oficina' ? 'Cancelar Ordem de Serviço' : 'Cancelar Venda'}
+          description={`${saleToDelete.type === 'Oficina' ? 'Ordem de Serviço' : 'Venda'}: #${saleToDelete.id}\nCliente: ${saleToDelete.customer_name || 'Cliente Balcão'}\nValor total: ${formatBRL(saleToDelete.total)}\nForma de pagamento: ${saleToDelete.payment_method || 'Não informada'}\n\nAo confirmar, o estorno financeiro será efetuado na modalidade original, as peças serão devolvidas ao estoque individual das variações e eventuais contas a receber e transações InfinitePay vinculadas serão canceladas.`}
+          confirmText="Confirmar cancelamento"
+          cancelText="Voltar"
+          isDestructive={true}
+          requireReason={true}
+          loading={isDeletingSale}
+          onConfirm={(reason) => handleConfirmDeleteSale(saleToDelete, reason)}
+          onClose={() => {
+            if (!isDeletingSale) setSaleToDelete(null);
+          }}
+        />
       )}
     </>
   );

@@ -264,27 +264,48 @@ const OSTab: React.FC<OSTabProps> = ({
 
             <div className="mt-6 pt-6 border-t border-slate-400 grid grid-cols-2 md:grid-cols-6 gap-4 dark:border-slate-700">
               {(() => {
-                const internalServices = (os.items || os.sale_items || [])?.filter(i => i.type === 'Adicional Interno') || [];
-                const totalAdicionais = internalServices.reduce((acc, i) => acc + (i.price * i.quantity), 0);
-                const laborItems = (os.items || os.sale_items || [])?.filter(i => i.type === 'Serviço' || i.type === 'Serviço Principal' || i.description === 'MÃO DE OBRA / SERVIÇOS AVULSOS') || [];
-                const laborTotal = laborItems.reduce((acc, i) => acc + (i.price * i.quantity), 0) || os.labor_value || 0;
-                const partsTotal = os.total - laborTotal;
-                
-                const partsItems = (os.items || os.sale_items || [])?.filter(i => 
-                  (i.product_id || i.type === 'Peça' || (!i.type && i.product_id)) && 
-                  i.type !== 'Serviço' && i.type !== 'Serviço Principal' && i.type !== 'Adicional Interno'
-                ) || [];
-                
-                const partsCost = partsItems.reduce((acc, item) => {
+                const allItems = os.items || os.sale_items || [];
+                const toC = (v: number) => Math.round((Number(v) || 0) * 100);
+                const internalServices = allItems.filter(i => i.type === 'Adicional Interno');
+                const totalAdicionaisCents = internalServices.reduce((acc, i) => acc + toC(i.price * i.quantity), 0);
+                const cardFeeItems = allItems.filter(i => i.type === 'Taxa Cartão');
+                const cardFeeCents = cardFeeItems.reduce((acc, i) => acc + toC(i.price * i.quantity), 0);
+                const laborItems = allItems.filter(i => i.type === 'Serviço' || i.type === 'Serviço Principal' || i.description === 'MÃO DE OBRA / SERVIÇOS AVULSOS');
+                const laborCents = laborItems.reduce((acc, i) => acc + toC(i.price * i.quantity), 0) || toC(os.labor_value || 0);
+
+                const partsItems = allItems.filter(i =>
+                  (i.product_id || i.type === 'Peça' || (!i.type && i.product_id)) &&
+                  i.type !== 'Serviço' && i.type !== 'Serviço Principal' && i.type !== 'Adicional Interno' && i.type !== 'Taxa Cartão'
+                );
+
+                const osTotalCents = toC(os.total || 0);
+                const partsItemsSumCents = partsItems.reduce((acc, i) => acc + toC(i.price * i.quantity), 0);
+                const partsTotalCents = partsItemsSumCents > 0
+                  ? partsItemsSumCents
+                  : Math.max(0, osTotalCents - laborCents - cardFeeCents);
+
+                const partsCostCents = partsItems.reduce((acc, item) => {
                   const product = products.find(p => p.id === item.product_id);
-                  const purchasePrice = product ? product.purchase_price : 0;
-                  return acc + (purchasePrice * item.quantity);
+                  const variant = item.variant_id && Array.isArray(product?.variants)
+                    ? product.variants.find((v: any) => String(v.id) === String(item.variant_id))
+                    : null;
+                  const purchasePrice = Number(variant?.purchase_price) || Number(product?.purchase_price) || 0;
+                  return acc + toC(purchasePrice * (Number(item.quantity) || 0));
                 }, 0);
 
-                const partsProfit = partsTotal - partsCost;
+                const partsProfitCents = partsTotalCents - partsCostCents;
+                const commissionCents = toC(os.commission || 0);
+                const totalMecanicoCents = commissionCents + totalAdicionaisCents;
+                const expectedNetCents = Math.max(0, osTotalCents - cardFeeCents);
+                const lucroLojaCents = expectedNetCents - partsCostCents - totalMecanicoCents;
 
-                const totalMecanico = os.commission + totalAdicionais;
-                const lucroLoja = os.total - totalMecanico;
+                const partsTotal = partsTotalCents / 100;
+                const partsCost = partsCostCents / 100;
+                const partsProfit = partsProfitCents / 100;
+                const laborTotal = laborCents / 100;
+                const cardFeeTotal = cardFeeCents / 100;
+                const expectedNet = expectedNetCents / 100;
+                const lucroLoja = lucroLojaCents / 100;
                 return (
                   <>
                     <div className="bg-slate-50 p-3 rounded-xl dark:bg-slate-900">
@@ -311,6 +332,18 @@ const OSTab: React.FC<OSTabProps> = ({
                       <p className="text-[9px] font-bold text-rose-500 uppercase">Lucro Loja</p>
                       <p className="font-bold text-rose-700">{formatBRL(lucroLoja)}</p>
                     </div>
+                    {cardFeeTotal > 0 && (
+                      <>
+                        <div className="bg-sky-50 p-3 rounded-xl dark:bg-sky-950/30 col-span-1 md:col-span-3">
+                          <p className="text-[9px] font-bold text-sky-600 dark:text-sky-400 uppercase">Taxa Repassada (Cartão)</p>
+                          <p className="font-bold text-sky-700 dark:text-sky-300">{formatBRL(cardFeeTotal)}</p>
+                        </div>
+                        <div className="bg-emerald-50 p-3 rounded-xl dark:bg-emerald-950/30 col-span-1 md:col-span-3">
+                          <p className="text-[9px] font-bold text-emerald-600 dark:text-emerald-400 uppercase">Líquido Previsto da Loja</p>
+                          <p className="font-bold text-emerald-700 dark:text-emerald-300">{formatBRL(expectedNet)}</p>
+                        </div>
+                      </>
+                    )}
                   </>
                 );
               })()}

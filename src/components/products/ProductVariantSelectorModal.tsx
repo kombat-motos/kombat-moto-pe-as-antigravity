@@ -60,24 +60,34 @@ export const ProductVariantSelectorModal: React.FC<ProductVariantSelectorModalPr
   formatBRL,
   titleContext = 'Venda PDV'
 }) => {
-  const [selectedVariantId, setSelectedVariantId] = useState<number | null>(null);
+  const [selectedVariantId, setSelectedVariantId] = useState<string | number | null>(null);
   const [quantity, setQuantity] = useState<number>(1);
   const [searchTerm, setSearchTerm] = useState<string>('');
+  const lastOpenedKeyRef = React.useRef<string>('');
 
-  // Reinicia estados ao abrir com novo produto
+  // Regra definitiva: produto agrupador não pode ser vendido usando o estoque agregado.
+  // Apenas variações comercializáveis (com SKU, EAN, preço e estoque próprios) aparecem para venda.
+  const allSelectableOptions = useMemo(() => {
+    return [...(variants || [])];
+  }, [variants]);
+
+  // Reinicia estados apenas ao abrir com um novo produto (nunca reseta durante seleção manual!)
   React.useEffect(() => {
-    if (isOpen && variants && variants.length > 0) {
-      // Seleciona a primeira variação que tenha estoque disponível por padrão
-      const firstWithStock = variants.find(v => (v.stock || 0) > 0 && v.status !== 'Inativo');
-      if (firstWithStock) {
-        setSelectedVariantId(firstWithStock.id);
-      } else {
-        setSelectedVariantId(variants[0].id);
-      }
+    if (!isOpen) {
+      lastOpenedKeyRef.current = '';
+      return;
+    }
+    const openKey = `${product?.id ?? 'none'}:${allSelectableOptions.length}`;
+    if (lastOpenedKeyRef.current === openKey) return;
+    lastOpenedKeyRef.current = openKey;
+
+    if (allSelectableOptions.length > 0) {
+      const firstWithStock = allSelectableOptions.find(v => (Number(v.stock) || 0) > 0 && v.status !== 'Inativo');
+      setSelectedVariantId(firstWithStock ? firstWithStock.id : allSelectableOptions[0].id);
       setQuantity(1);
       setSearchTerm('');
     }
-  }, [isOpen, product?.id, variants]);
+  }, [isOpen, product?.id, allSelectableOptions.length]);
 
   const getEffectivePrice = (v: ProductVariantItem): number => {
     if ((chargeType === 'credito_30_dias' || chargeType === 'fiado') && v.sale_price_credit && Number(v.sale_price_credit) > 0) {
@@ -90,27 +100,31 @@ export const ProductVariantSelectorModal: React.FC<ProductVariantSelectorModalPr
   };
 
   const getVariantLabel = (v: ProductVariantItem): string => {
+    let parsed: Record<string, any> = {};
     if (typeof v.attribute_combination === 'object' && v.attribute_combination !== null) {
-      return Object.entries(v.attribute_combination)
-        .map(([_, val]) => String(val))
-        .join(' - ');
+      parsed = v.attribute_combination;
     } else if (typeof v.attribute_combination === 'string') {
       try {
-        const parsed = JSON.parse(v.attribute_combination);
-        return Object.entries(parsed)
-          .map(([_, val]) => String(val))
-          .join(' - ');
-      } catch (e) {
-        return v.attribute_combination;
+        parsed = JSON.parse(v.attribute_combination) || {};
+      } catch {
+        return v.attribute_combination || v.sku || 'Opção';
       }
     }
-    return v.sku || 'Opção';
+    // Se a variação tem nome comercial próprio (ex.: MANICOTO FREIO COMP. T1150 C/ ROSCA), usa exclusivamente ele
+    const ownName = String(
+      parsed.Variacao || parsed.variacao || parsed['Variação'] || parsed.Nome || parsed.nome || ''
+    ).trim();
+    if (ownName) return ownName;
+
+    const vals = Object.values(parsed)
+      .map(val => String(val || '').trim())
+      .filter(Boolean);
+    return vals.length > 0 ? vals.join(' - ') : (v.sku || 'Opção');
   };
 
-  // Separa e ordena: primeiro as variações COM estoque, depois as SEM estoque (em vermelho e bloqueadas)
+  // Separa e ordena: primeiro as opções COM estoque, depois as SEM estoque (em vermelho e bloqueadas)
   const processedVariants = useMemo(() => {
-    if (!variants || !Array.isArray(variants)) return [];
-    const list = [...variants];
+    const list = [...allSelectableOptions];
     // Filtro de busca interna rápida por cor, ano, sku, barcode ou nome
     const filtered = searchTerm.trim() === ''
       ? list
@@ -123,39 +137,53 @@ export const ProductVariantSelectorModal: React.FC<ProductVariantSelectorModalPr
           return label.includes(q) || sku.includes(q) || ean.includes(q) || loc.includes(q);
         });
 
-    // Ordenação: 1. Com estoque primeiro (v.stock > 0), 2. Sem estoque depois
+    // Ordenação: 1. Com estoque primeiro (v.stock > 0), 2. Produto Principal primeiro entre os com estoque
     return filtered.sort((a, b) => {
-      const aStock = (a.stock || 0) > 0 ? 1 : 0;
-      const bStock = (b.stock || 0) > 0 ? 1 : 0;
-      if (aStock !== bStock) return bStock - aStock; // 1 antes de 0
+      const aStock = (Number(a.stock) || 0) > 0 ? 1 : 0;
+      const bStock = (Number(b.stock) || 0) > 0 ? 1 : 0;
+      if (aStock !== bStock) return bStock - aStock;
+      if (a.id === -1 && b.id !== -1) return -1;
+      if (b.id === -1 && a.id !== -1) return 1;
       return getVariantLabel(a).localeCompare(getVariantLabel(b));
     });
-  }, [variants, searchTerm]);
+  }, [allSelectableOptions, searchTerm]);
 
   // Se não estiver aberto ou não tiver produto, NÃO RENDERIZA NADA (mas todos os hooks já foram chamados)
   if (!isOpen || !product) return null;
 
-  const selectedVariant = variants.find(v => v.id === selectedVariantId) || null;
+  const selectedVariant = allSelectableOptions.find(v => String(v.id) === String(selectedVariantId)) || null;
   const effectivePrice = selectedVariant ? getEffectivePrice(selectedVariant) : 0;
   const totalPrice = effectivePrice * quantity;
-  const isSelectedOutOfStock = !selectedVariant || (selectedVariant.stock || 0) <= 0;
+  const isSelectedOutOfStock = !selectedVariant || (Number(selectedVariant.stock) || 0) <= 0;
 
-  const handleConfirm = () => {
+  const handleConfirm = (e?: React.MouseEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    console.log('[PDV_VARIANT_DEBUG] handleConfirm acionado', {
+      selectedVariantId,
+      foundVariantId: selectedVariant?.id,
+      sku: selectedVariant?.sku,
+      stock: selectedVariant?.stock,
+      quantity
+    });
     if (!selectedVariant) {
       alert('Selecione uma variação antes de adicionar.');
       return;
     }
-    if ((selectedVariant.stock || 0) <= 0) {
+    const availableStock = Number(selectedVariant.stock) || 0;
+    if (availableStock <= 0) {
       alert('Esta variação está sem estoque e não pode ser vendida.');
       return;
     }
-    if (quantity <= 0) {
-      alert('Informe uma quantidade válida.');
+    if (quantity <= 0 || quantity > availableStock) {
+      alert(`Informe uma quantidade válida (disponível: ${availableStock}).`);
       return;
     }
 
     const varDesc = getVariantLabel(selectedVariant);
-    const fullDesc = `${product.description} (${varDesc})`;
+    const fullDesc = varDesc || product.description;
     const unit = product.unit || 'UN';
 
     onSelectVariant({
@@ -165,8 +193,8 @@ export const ProductVariantSelectorModal: React.FC<ProductVariantSelectorModalPr
       total: totalPrice,
       fullDescription: fullDesc,
       variantDescription: varDesc,
-      sku: selectedVariant.sku || product.sku || '',
-      barcode: selectedVariant.barcode || product.barcode || '',
+      sku: selectedVariant.sku || '',
+      barcode: selectedVariant.barcode || '',
       unit
     });
 
@@ -181,7 +209,7 @@ export const ProductVariantSelectorModal: React.FC<ProductVariantSelectorModalPr
   const unitLabel = product.unit ? product.unit.toUpperCase() : 'UN';
 
   return (
-    <div className="fixed inset-0 z-[350] flex items-center justify-center bg-black/85 backdrop-blur-md p-3 sm:p-5">
+    <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/85 backdrop-blur-md p-3 sm:p-5">
       <div className="relative w-full max-w-4xl bg-[#0B111E] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh] animate-in fade-in zoom-in-95 duration-200">
         
         {/* CABEÇALHO DO MODAL */}
@@ -282,9 +310,9 @@ export const ProductVariantSelectorModal: React.FC<ProductVariantSelectorModalPr
             </div>
           ) : (
             processedVariants.map((v) => {
-              const isSelected = selectedVariantId === v.id;
+              const isSelected = String(selectedVariantId) === String(v.id);
               const price = getEffectivePrice(v);
-              const isOutOfStock = (v.stock || 0) <= 0;
+              const isOutOfStock = (Number(v.stock) || 0) <= 0;
               const isInactive = v.status === 'Inativo';
               const isBlocked = isOutOfStock || isInactive;
               const label = getVariantLabel(v);
@@ -292,9 +320,18 @@ export const ProductVariantSelectorModal: React.FC<ProductVariantSelectorModalPr
               return (
                 <div
                   key={v.id}
-                  onClick={() => {
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!isBlocked) {
+                      console.log('[PDV_VARIANT_DEBUG] variação clicada', { id: v.id, sku: v.sku });
+                      setSelectedVariantId(v.id);
+                    }
+                  }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
                     if (!isBlocked) {
                       setSelectedVariantId(v.id);
+                      setTimeout(() => handleConfirm(), 0);
                     }
                   }}
                   className={`p-3.5 rounded-xl border transition-all flex items-center justify-between gap-3 ${

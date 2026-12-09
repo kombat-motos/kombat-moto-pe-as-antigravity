@@ -1265,7 +1265,7 @@ const PDVTabComponent: React.FC<PDVTabProps> = ({
                             {item.description}
                           </p>
                           <span className="text-[9px] text-slate-400 font-mono block leading-none mt-0.5">
-                            SKU: {productRef?.sku || '---'}
+                            SKU: {item.sku || productRef?.sku || '---'}
                           </span>
                         </div>
                       </div>
