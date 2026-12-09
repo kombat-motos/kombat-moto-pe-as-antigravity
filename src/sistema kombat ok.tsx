@@ -3164,6 +3164,14 @@ export default function App() {
       }
     }
 
+    const osCardPayload = osForm.payment_method === 'Cartão' ? {
+      card_modality: (osForm as any).card_modality || 'CREDITO',
+      card_brand: (osForm as any).card_brand || 'Mastercard',
+      card_channel: (osForm as any).card_channel || 'POS',
+      pass_through: (osForm as any).pass_through !== undefined ? Boolean((osForm as any).pass_through) : true,
+      original_amount: totalBase,
+    } : {};
+
     try {
       setLoading(true);
       if (editingOS) {
@@ -3187,7 +3195,8 @@ export default function App() {
           motorcycle_id: motorcycle?.id,
           motorcycle_km: parseInt(osForm.km) || 0,
           charge_type: osForm.charge_type,
-          installments: osForm.installments
+          installments: osForm.installments,
+          ...osCardPayload
         });
       } else {
         await localApi.post('sales', {
@@ -3213,7 +3222,8 @@ export default function App() {
           motorcycle_id: motorcycle?.id,
           motorcycle_km: parseInt(osForm.km) || 0,
           charge_type: osForm.charge_type,
-          installments: osForm.installments
+          installments: osForm.installments,
+          ...osCardPayload
         });
       }
 
