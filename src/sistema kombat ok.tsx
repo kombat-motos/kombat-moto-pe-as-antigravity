@@ -21,6 +21,7 @@ import {
   Printer,
   Settings,
   Settings2,
+  Smartphone,
   Sparkles,
   Wrench,
   Wallet,
