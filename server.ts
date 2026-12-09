@@ -3176,46 +3176,57 @@ async function startServer() {
   });
 
   // Salvar Produto Completo ERP (com variações, aplicações, fornecedores e movimentação inicial)
-  const erpSaveIdempotencyCache = new Map<string, { id: number; expiresAt: number }>();
+  // Tabela aditiva de idempotência persistente em SQLite (v0.4.25 — sobrevive a reinicializações)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS product_save_idempotency (
+      idempotency_key TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      environment TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      saved_product_id INTEGER NOT NULL,
+      created_at TEXT NOT NULL
+    )
+  `);
 
   app.post("/api/products/erp-save", authenticateToken, (req, res) => {
     const userId = req.user!.id;
     const userRole = String(req.user?.role || '').toLowerCase();
+    const envName = String(process.env.RAILWAY_ENVIRONMENT_NAME || 'staging').toLowerCase();
     const ua = String(req.get('user-agent') || '').toLowerCase();
+    const hostHeader = String(req.get('host') || '').toLowerCase();
+    const originHeader = String(req.get('origin') || req.get('referer') || '').toLowerCase();
+    const isSameOriginWebBrowser = Boolean(
+      hostHeader &&
+      originHeader &&
+      originHeader.includes(hostHeader) &&
+      String(req.headers['x-kombat-client'] || '').toLowerCase() !== 'mobile' &&
+      (req.user as any)?.client_type !== 'mobile'
+    );
     const isMobileClient =
+      (req.user as any)?.client_type === 'mobile' ||
       String(req.headers['x-kombat-client'] || '').toLowerCase() === 'mobile' ||
       ua.includes('expo') ||
       ua.includes('okhttp') ||
       ua.includes('cfnetwork') ||
-      ua.includes('reactnative');
+      ua.includes('reactnative') ||
+      !isSameOriginWebBrowser;
 
-    // 1. Restrição de segurança v0.4.17: apenas perfil ADMIN
+    // 1. Restrição de segurança v0.4.17+: apenas perfil ADMIN
     if (userRole !== 'admin') {
       return res.status(403).json({
         error: "Acesso negado: apenas usuários com perfil ADMIN podem cadastrar ou editar produtos por esta rota."
       });
     }
 
-    // 2. Trava controlada pelo backend para gravação Mobile em produção (desativada por padrão em produção)
+    // 2. Trava controlada pelo servidor em produção (impossível contornar removendo cabeçalhos ou com token antigo)
     if (
       isMobileClient &&
-      String(process.env.RAILWAY_ENVIRONMENT_NAME || '').toLowerCase() === 'production' &&
+      envName === 'production' &&
       process.env.MOBILE_PROD_PRODUCT_WRITE_ENABLED !== 'true'
     ) {
       return res.status(403).json({
         error: "Gravação de produtos pelo KOMBAT MOBILE AI em produção está desativada por segurança no servidor."
       });
-    }
-
-    // 3. Idempotência contra duplo clique / reenvio por falha de conexão
-    const idemHeader = String(req.headers['x-idempotency-key'] || '').trim();
-    const idemKey = idemHeader ? `${userId}:${idemHeader}` : '';
-    if (idemKey) {
-      const nowMs = Date.now();
-      const cached = erpSaveIdempotencyCache.get(idemKey);
-      if (cached && cached.expiresAt > nowMs) {
-        return res.json({ success: true, id: cached.id, idempotent_replay: true });
-      }
     }
 
     const { product, variants, applications, suppliers } = req.body;
@@ -3224,8 +3235,28 @@ async function startServer() {
       return res.status(400).json({ error: "Descrição do produto é obrigatória" });
     }
 
+    // 3. Idempotência persistente em SQLite (v0.4.25): vinculada a user_id + ambiente + SHA-256 do payload
+    const idemHeader = String(req.headers['x-idempotency-key'] || '').trim();
+    const idemKey = idemHeader ? `${envName}:${userId}:${idemHeader}` : '';
+    const requestHash = idemKey
+      ? crypto.createHash('sha256').update(JSON.stringify({ product, variants: variants || [], applications: applications || [], suppliers: suppliers || [] })).digest('hex')
+      : '';
+
     try {
       const saveTx = db.transaction(() => {
+        if (idemKey) {
+          const existingIdem = db.prepare(
+            "SELECT user_id, request_hash, saved_product_id FROM product_save_idempotency WHERE idempotency_key = ?"
+          ).get(idemKey) as any;
+          if (existingIdem) {
+            if (Number(existingIdem.user_id) === Number(userId) && existingIdem.request_hash === requestHash) {
+              return { id: Number(existingIdem.saved_product_id), idempotent_replay: true };
+            }
+            const e: any = new Error("Chave de idempotência já utilizada anteriormente com conteúdo diferente.");
+            e.statusCode = 409;
+            throw e;
+          }
+        }
         let productId = product.id ? parseInt(product.id) : null;
         const existingProd = productId
           ? (db.prepare("SELECT * FROM products WHERE id = ? AND user_id = ?").get(productId, userId) as any)
@@ -3513,13 +3544,20 @@ async function startServer() {
           }
         }
 
-        return productId;
+        if (idemKey) {
+          db.prepare(`
+            INSERT INTO product_save_idempotency (idempotency_key, user_id, environment, request_hash, saved_product_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `).run(idemKey, userId, envName, requestHash, productId, new Date().toISOString());
+        }
+
+        return { id: productId, idempotent_replay: false };
       });
 
-      const savedId = saveTx();
-
-      if (idemKey) {
-        erpSaveIdempotencyCache.set(idemKey, { id: Number(savedId), expiresAt: Date.now() + 120_000 });
+      const txRes = saveTx();
+      const savedId = txRes.id;
+      if (txRes.idempotent_replay) {
+        return res.json({ success: true, id: savedId, idempotent_replay: true });
       }
 
       // 5. Registro de auditoria completo (Mobile / Web)
