@@ -145,10 +145,11 @@ export function createFinancialRouter(deps: FinancialRouterDeps): Router {
         observation: combinedObs || undefined,
         received_by: req.body.received_by || req.user?.name || req.user?.username,
         idempotency_key: idempotencyKey,
+        cash_amount_cents: cardSimulation && cardSimulation.gross_total_cents > 0 ? cardSimulation.gross_total_cents : undefined,
         operator_user_id: req.user!.id,
         operator_username: req.user!.username,
         operator_role: req.user!.role
-      });
+      } as any);
 
       if (feesService && cardSimulation && !result.idempotent_replay) {
         feesService.recordCardTransaction({
@@ -173,11 +174,6 @@ export function createFinancialRouter(deps: FinancialRouterDeps): Router {
           absorb_reason: cardMeta?.absorb_reason || null,
           created_by: req.user?.name || req.user?.username
         });
-        // Padronização financeira: no fluxo de movimentações por cartão, registra o valor bruto cobrado (mesmo padrão do PDV e O.S.)
-        if (result.cash_transaction_id && cardSimulation.gross_total_cents > cardSimulation.net_target_cents) {
-          db.prepare("UPDATE cash_transactions SET amount = ? WHERE id = ?")
-            .run(Number((cardSimulation.gross_total_cents / 100).toFixed(2)), result.cash_transaction_id);
-        }
       }
 
       res.json({

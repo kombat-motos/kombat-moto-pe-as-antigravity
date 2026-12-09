@@ -1055,6 +1055,11 @@ export class FinancialService {
       const notesLabel = preview.allocations.map(a => a.identifier).join(', ');
       const cashDesc = `Recebimento #${receiptNumber} - ${preview.customer_name} (${canonicalMethod}) [${notesLabel}]`;
 
+      const cashAmountToInsert =
+        (input as any).cash_amount_cents && Number((input as any).cash_amount_cents) > 0
+          ? fromCents(Math.round(Number((input as any).cash_amount_cents)))
+          : preview.amount;
+
       const cashInfo = this.db.prepare(`
         INSERT INTO cash_transactions (
           user_id, session_id, type, amount, description, created_at,
@@ -1063,7 +1068,7 @@ export class FinancialService {
       `).run(
         input.operator_user_id,
         openSession ? openSession.id : null,
-        preview.amount,
+        cashAmountToInsert,
         cashDesc,
         nowIso,
         canonicalMethod,
@@ -1165,6 +1170,7 @@ export class FinancialService {
       success: true,
       idempotent_replay: txResult.idempotent_replay,
       payment_id: txResult.payment_id,
+      cash_transaction_id: receipt?.cash_transaction_id ?? null,
       receipt_number: txResult.receipt_number,
       receipt,
       customer_account: updatedAccount
@@ -1370,16 +1376,32 @@ export class FinancialService {
         `).run(nowIso, operatorLabel, `Estorno integral do recibo #${payment.receipt_number}: ${reason}`, payment.id);
       } else {
         const remainingDebtCents = Math.max(0, Number(payment.amount_cents) - newTotalReversedCents);
-        const partialNote = `Estorno parcial R$ ${fromCents(reverseAmountCents).toFixed(2)} (remanescente R$ ${fromCents(remainingDebtCents).toFixed(2)}) | Motivo: ${reason}`;
-        this.db.prepare(`
-          UPDATE card_transactions
-          SET reconciliation_note = CASE
-            WHEN reconciliation_note IS NULL OR reconciliation_note = '' THEN ?
-            ELSE reconciliation_note || ' | ' || ?
-          END
-          WHERE payment_id = ?
-            AND reconciliation_status != 'CANCELADO'
-        `).run(partialNote, partialNote, payment.id);
+        const cardTx = this.db.prepare(
+          `SELECT id, original_amount_cents, gross_charged_cents, surcharge_cents, expected_fee_cents, expected_net_cents
+           FROM card_transactions WHERE payment_id = ? AND reconciliation_status != 'CANCELADO' LIMIT 1`
+        ).get(payment.id) as any;
+        if (cardTx && Number(payment.amount_cents) > 0) {
+          const remRatio = remainingDebtCents / Number(payment.amount_cents);
+          const newOrigCents = remainingDebtCents;
+          const newGrossCents = Math.max(0, Math.round(Number(cardTx.gross_charged_cents) * remRatio));
+          const newFeeCents = Math.max(0, Math.round(Number(cardTx.expected_fee_cents) * remRatio));
+          const newNetCents = Math.max(0, newGrossCents - newFeeCents);
+          const newSurchargeCents = Math.max(0, newGrossCents - newOrigCents);
+          const partialNote = `Estorno parcial R$ ${fromCents(reverseAmountCents).toFixed(2)} (orig bruto R$ ${fromCents(cardTx.gross_charged_cents).toFixed(2)}, remanescente bruto R$ ${fromCents(newGrossCents).toFixed(2)}, dívida remanescente R$ ${fromCents(remainingDebtCents).toFixed(2)}) | Motivo: ${reason}`;
+          this.db.prepare(`
+            UPDATE card_transactions
+            SET original_amount_cents = ?,
+                gross_charged_cents = ?,
+                surcharge_cents = ?,
+                expected_fee_cents = ?,
+                expected_net_cents = ?,
+                reconciliation_note = CASE
+                  WHEN reconciliation_note IS NULL OR reconciliation_note = '' THEN ?
+                  ELSE reconciliation_note || ' | ' || ?
+                END
+            WHERE id = ?
+          `).run(newOrigCents, newGrossCents, newSurchargeCents, newFeeCents, newNetCents, partialNote, partialNote, cardTx.id);
+        }
       }
 
       this.db.prepare(`
