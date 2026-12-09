@@ -1310,6 +1310,28 @@ export class FinancialService {
       const isFull = (Number(payment.reversed_amount_cents || 0) + reverseAmountCents) >= Number(payment.amount_cents);
       const revDesc = `[ESTORNO ${isFull ? 'INTEGRAL' : 'PARCIAL'}] Recibo #${payment.receipt_number} - ${payment.customer_name} (${payment.payment_method}) | Motivo: ${reason}`;
 
+      // Padronização financeira: estorna exatamente o valor registrado na movimentação original de caixa (bruto para novos cartões, original para legados)
+      let cashReverseCents = reverseAmountCents;
+      if (payment.cash_transaction_id) {
+        const origCash = this.db.prepare("SELECT amount FROM cash_transactions WHERE id = ?").get(payment.cash_transaction_id) as any;
+        if (origCash && Number(origCash.amount) > 0) {
+          const origCashCents = Math.round(Number(origCash.amount) * 100);
+          const alreadyRevCashRow = this.db.prepare(
+            "SELECT COALESCE(SUM(amount), 0) as s FROM cash_transactions WHERE reversed_from_id = ? AND type = 'Saída'"
+          ).get(payment.cash_transaction_id) as any;
+          const alreadyRevCashCents = Math.round(Number(alreadyRevCashRow?.s || 0) * 100);
+          const remainingCashCents = Math.max(0, origCashCents - alreadyRevCashCents);
+          if (isFull) {
+            cashReverseCents = remainingCashCents > 0 ? remainingCashCents : origCashCents;
+          } else if (Number(payment.amount_cents) > 0) {
+            cashReverseCents = Math.min(
+              remainingCashCents,
+              Math.round((reverseAmountCents / Number(payment.amount_cents)) * origCashCents)
+            );
+          }
+        }
+      }
+
       const revCashInfo = this.db.prepare(`
         INSERT INTO cash_transactions (
           user_id, session_id, type, amount, description, created_at,
@@ -1318,7 +1340,7 @@ export class FinancialService {
       `).run(
         input.operator_user_id,
         openSession ? openSession.id : null,
-        fromCents(reverseAmountCents),
+        fromCents(cashReverseCents),
         revDesc,
         nowIso,
         payment.cash_transaction_id || null,
@@ -1333,6 +1355,31 @@ export class FinancialService {
 
       if (newPayStatus === 'ESTORNADO' && payment.cash_transaction_id) {
         this.db.prepare("UPDATE cash_transactions SET is_reversed = 1 WHERE id = ?").run(payment.cash_transaction_id);
+      }
+
+      // Integração atômica InfinitePay: cancela card_transactions no estorno integral ou registra nota de auditoria no estorno parcial
+      if (newPayStatus === 'ESTORNADO') {
+        this.db.prepare(`
+          UPDATE card_transactions
+          SET reconciliation_status = 'CANCELADO',
+              reconciled_at = ?,
+              reconciled_by = ?,
+              reconciliation_note = ?
+          WHERE payment_id = ?
+            AND reconciliation_status != 'CANCELADO'
+        `).run(nowIso, operatorLabel, `Estorno integral do recibo #${payment.receipt_number}: ${reason}`, payment.id);
+      } else {
+        const remainingDebtCents = Math.max(0, Number(payment.amount_cents) - newTotalReversedCents);
+        const partialNote = `Estorno parcial R$ ${fromCents(reverseAmountCents).toFixed(2)} (remanescente R$ ${fromCents(remainingDebtCents).toFixed(2)}) | Motivo: ${reason}`;
+        this.db.prepare(`
+          UPDATE card_transactions
+          SET reconciliation_note = CASE
+            WHEN reconciliation_note IS NULL OR reconciliation_note = '' THEN ?
+            ELSE reconciliation_note || ' | ' || ?
+          END
+          WHERE payment_id = ?
+            AND reconciliation_status != 'CANCELADO'
+        `).run(partialNote, partialNote, payment.id);
       }
 
       this.db.prepare(`

@@ -151,31 +151,32 @@ export function createFinancialRouter(deps: FinancialRouterDeps): Router {
       });
 
       if (feesService && cardSimulation && !result.idempotent_replay) {
-        try {
-          feesService.recordCardTransaction({
-            origin_type: 'RECEBIMENTO',
-            origin_id: result.payment_id,
-            payment_id: result.payment_id,
-            customer_id: Number(req.body.customer_id),
-            customer_name: result.receipt?.customer_name || null,
-            operator_name: cardSimulation.operator_name,
-            channel: cardSimulation.channel,
-            brand: cardSimulation.brand,
-            modality: cardSimulation.modality,
-            installments: cardSimulation.installments,
-            pass_through: cardSimulation.pass_through,
-            rate_percent: cardSimulation.rate_percent,
-            rule_version: cardSimulation.rule_version,
-            original_amount_cents: cardSimulation.net_target_cents,
-            gross_charged_cents: cardSimulation.gross_total_cents,
-            surcharge_cents: cardSimulation.surcharge_cents,
-            expected_fee_cents: cardSimulation.fee_cents,
-            expected_net_cents: cardSimulation.estimated_store_net_cents,
-            absorb_reason: cardMeta?.absorb_reason || null,
-            created_by: req.user?.name || req.user?.username
-          });
-        } catch (cardErr) {
-          console.error('[FEES] Failed to log card transaction for payment:', cardErr);
+        feesService.recordCardTransaction({
+          origin_type: 'RECEBIMENTO',
+          origin_id: result.payment_id,
+          payment_id: result.payment_id,
+          customer_id: Number(req.body.customer_id),
+          customer_name: result.receipt?.customer_name || null,
+          operator_name: cardSimulation.operator_name,
+          channel: cardSimulation.channel,
+          brand: cardSimulation.brand,
+          modality: cardSimulation.modality,
+          installments: cardSimulation.installments,
+          pass_through: cardSimulation.pass_through,
+          rate_percent: cardSimulation.rate_percent,
+          rule_version: cardSimulation.rule_version,
+          original_amount_cents: cardSimulation.net_target_cents,
+          gross_charged_cents: cardSimulation.gross_total_cents,
+          surcharge_cents: cardSimulation.surcharge_cents,
+          expected_fee_cents: cardSimulation.fee_cents,
+          expected_net_cents: cardSimulation.estimated_store_net_cents,
+          absorb_reason: cardMeta?.absorb_reason || null,
+          created_by: req.user?.name || req.user?.username
+        });
+        // Padronização financeira: no fluxo de movimentações por cartão, registra o valor bruto cobrado (mesmo padrão do PDV e O.S.)
+        if (result.cash_transaction_id && cardSimulation.gross_total_cents > cardSimulation.net_target_cents) {
+          db.prepare("UPDATE cash_transactions SET amount = ? WHERE id = ?")
+            .run(Number((cardSimulation.gross_total_cents / 100).toFixed(2)), result.cash_transaction_id);
         }
       }
 
