@@ -563,6 +563,7 @@ export class FeesService {
     originalAmountReais?: number | null;
     channel?: string | null;
     brand?: string | null;
+    modality?: string | null;
     installments?: number | null;
     passThrough?: boolean | null;
     absorbReason?: string | null;
@@ -570,11 +571,31 @@ export class FeesService {
     createdBy?: string | null;
   }): number | null {
     if (params.paymentStatus !== 'Pago') return null;
-    const pm = String(params.paymentMethod || '').toLowerCase();
-    const isCredit = pm.includes('crédito') || pm.includes('credito');
-    const isDebit = pm.includes('débito') || pm.includes('debito');
-    if (!isCredit && !isDebit) return null;
+    const pm = String(params.paymentMethod || '').trim().toLowerCase();
+    const isExplicitCredit = pm.includes('crédito') || pm.includes('credito');
+    const isExplicitDebit = pm.includes('débito') || pm.includes('debito');
+    const isGenericCard = pm.includes('cartão') || pm.includes('cartao');
+    if (!isExplicitCredit && !isExplicitDebit && !isGenericCard) return null;
     if (!Number.isFinite(params.totalReais) || params.totalReais <= 0) return null;
+
+    // Prioriza modalidade explicitamente informada; nunca assume crédito para 'Cartão' genérico sem modalidade
+    const rawMod = String(params.modality || '').trim().toUpperCase();
+    let modality: 'CREDITO' | 'DEBITO';
+    if (rawMod === 'DEBITO' || rawMod === 'DÉBITO') {
+      modality = 'DEBITO';
+    } else if (rawMod === 'CREDITO' || rawMod === 'CRÉDITO') {
+      modality = 'CREDITO';
+    } else if (isExplicitDebit) {
+      modality = 'DEBITO';
+    } else if (isExplicitCredit) {
+      modality = 'CREDITO';
+    } else {
+      throw new FeesValidationError(
+        'Modalidade do cartão (CREDITO ou DEBITO) obrigatória para pagamentos em cartão.',
+        400,
+        'CARD_MODALITY_REQUIRED'
+      );
+    }
 
     // Idempotência: evita duplicidade para a mesma venda ativa
     const existing = this.db.prepare(
@@ -582,7 +603,6 @@ export class FeesService {
     ).get(params.saleId as any) as any;
     if (existing) return Number(existing.id);
 
-    const modality = isDebit ? 'DEBITO' : 'CREDITO';
     const channel = (params.channel || 'POS') as any;
     const brand = (params.brand || 'Mastercard') as any;
     const installments = modality === 'DEBITO' ? 1 : Math.max(1, Math.min(12, Number(params.installments) || 1));
@@ -604,7 +624,7 @@ export class FeesService {
     const ratePercent = Number(sim.rate_percent ?? 0);
     const ruleVersion = Number(sim.rule_version ?? 1);
     const finalGrossCents = hasOriginal && sim.available && sim.gross_total_cents > 0 ? sim.gross_total_cents : grossCents;
-    const finalFeeCents = Math.round((finalGrossCents * ratePercent) / 100);
+    const finalFeeCents = hasOriginal && sim.available && sim.fee_cents > 0 ? sim.fee_cents : Math.round((finalGrossCents * ratePercent) / 100);
     const finalNetCents = Math.max(0, finalGrossCents - finalFeeCents);
     const finalOriginalCents = hasOriginal ? baseCents : (passThrough ? finalNetCents : finalGrossCents);
     const finalSurchargeCents = Math.max(0, finalGrossCents - finalOriginalCents);
@@ -652,6 +672,22 @@ export class FeesService {
       WHERE sale_id = ?
         AND reconciliation_status != 'CANCELADO'
     `).run(new Date().toISOString(), actor, reason || 'Cancelamento de venda', saleId as any);
+    return Number(info.changes || 0);
+  }
+
+  /**
+   * Cancela atomicamente transações de cartão vinculadas a uma Ordem de Serviço cancelada.
+   */
+  cancelCardTransactionsByOsId(osId: number, actor: string, reason: string): number {
+    const info = this.db.prepare(`
+      UPDATE card_transactions
+      SET reconciliation_status = 'CANCELADO',
+          reconciled_at = ?,
+          reconciled_by = ?,
+          reconciliation_note = ?
+      WHERE os_id = ?
+        AND reconciliation_status != 'CANCELADO'
+    `).run(new Date().toISOString(), actor, reason || 'Cancelamento de Ordem de Serviço', osId);
     return Number(info.changes || 0);
   }
 

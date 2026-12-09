@@ -3541,6 +3541,7 @@ async function startServer() {
         originalAmountReais: req.body.original_amount !== undefined && req.body.original_amount !== null ? parseFloat(req.body.original_amount) : null,
         channel: req.body.card_channel || null,
         brand: req.body.card_brand || null,
+        modality: req.body.card_modality || req.body.modality || null,
         installments: req.body.installments ? parseInt(req.body.installments) : 1,
         passThrough: req.body.pass_through !== undefined ? Boolean(req.body.pass_through) : true,
         absorbReason: req.body.absorb_reason || null,
@@ -3703,6 +3704,7 @@ async function startServer() {
         originalAmountReais: req.body.original_amount !== undefined && req.body.original_amount !== null ? parseFloat(req.body.original_amount) : null,
         channel: req.body.card_channel || null,
         brand: req.body.card_brand || null,
+        modality: req.body.card_modality || req.body.modality || null,
         installments: req.body.installments ? parseInt(req.body.installments) : 1,
         passThrough: req.body.pass_through !== undefined ? Boolean(req.body.pass_through) : true,
         absorbReason: req.body.absorb_reason || null,
@@ -5245,6 +5247,12 @@ async function startServer() {
 
         // 2. Cancelar créditos vinculados a esta OS
         db.prepare("UPDATE credit SET status = 'Cancelado' WHERE os_id = ?").run(servicoId);
+        // 2.1 Cancelar transações InfinitePay vinculadas a esta OS (por os_id e sale_id, preservando auditoria)
+        const osCancelActor = req.user?.name || req.user?.username || 'Operador';
+        feesService.cancelCardTransactionsByOsId(servicoId, osCancelActor, String(reason));
+        if (servico.sale_id) {
+          feesService.cancelCardTransactionsBySaleId(servico.sale_id, osCancelActor, String(reason));
+        }
 
         // 3. Soft-delete da OS
         const nowIso = new Date().toISOString();
