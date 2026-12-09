@@ -3176,8 +3176,42 @@ async function startServer() {
   });
 
   // Salvar Produto Completo ERP (com variações, aplicações, fornecedores e movimentação inicial)
+  const erpSaveIdempotencyCache = new Map<string, { id: number; expiresAt: number }>();
+
   app.post("/api/products/erp-save", authenticateToken, (req, res) => {
     const userId = req.user!.id;
+    const userRole = String(req.user?.role || '').toLowerCase();
+    const isMobileClient = String(req.headers['x-kombat-client'] || '').toLowerCase() === 'mobile';
+
+    // 1. Restrição de segurança v0.4.17: apenas perfil ADMIN
+    if (userRole !== 'admin') {
+      return res.status(403).json({
+        error: "Acesso negado: apenas usuários com perfil ADMIN podem cadastrar ou editar produtos por esta rota."
+      });
+    }
+
+    // 2. Trava controlada pelo backend para gravação Mobile em produção (desativada por padrão em produção)
+    if (
+      isMobileClient &&
+      String(process.env.RAILWAY_ENVIRONMENT_NAME || '').toLowerCase() === 'production' &&
+      process.env.MOBILE_PROD_PRODUCT_WRITE_ENABLED !== 'true'
+    ) {
+      return res.status(403).json({
+        error: "Gravação de produtos pelo KOMBAT MOBILE AI em produção está desativada por segurança no servidor."
+      });
+    }
+
+    // 3. Idempotência contra duplo clique / reenvio por falha de conexão
+    const idemHeader = String(req.headers['x-idempotency-key'] || '').trim();
+    const idemKey = idemHeader ? `${userId}:${idemHeader}` : '';
+    if (idemKey) {
+      const nowMs = Date.now();
+      const cached = erpSaveIdempotencyCache.get(idemKey);
+      if (cached && cached.expiresAt > nowMs) {
+        return res.json({ success: true, id: cached.id, idempotent_replay: true });
+      }
+    }
+
     const { product, variants, applications, suppliers } = req.body;
 
     if (!product || !product.description) {
@@ -3190,6 +3224,79 @@ async function startServer() {
         const existingProd = productId
           ? (db.prepare("SELECT * FROM products WHERE id = ? AND user_id = ?").get(productId, userId) as any)
           : null;
+
+        // 4. Proteção contra duplicidade de EAN e SKU entre produtos e variações (ignorando o próprio registro na edição)
+        const prodEan = String(product.barcode || '').trim();
+        const prodSku = String(product.sku || '').trim();
+        if (prodEan) {
+          const dupProdEan = db.prepare(
+            "SELECT id, description FROM products WHERE user_id = ? AND barcode = ? AND (? IS NULL OR id != ?)"
+          ).get(userId, prodEan, productId, productId) as any;
+          if (dupProdEan) {
+            const e: any = new Error(`EAN ${prodEan} já cadastrado no produto #${dupProdEan.id} (${dupProdEan.description}).`);
+            e.statusCode = 409;
+            throw e;
+          }
+          const dupVarEan = db.prepare(
+            "SELECT id, product_id, sku FROM product_variants WHERE user_id = ? AND barcode = ? AND (? IS NULL OR product_id != ?)"
+          ).get(userId, prodEan, productId, productId) as any;
+          if (dupVarEan) {
+            const e: any = new Error(`EAN ${prodEan} já cadastrado na variação #${dupVarEan.id} (SKU ${dupVarEan.sku}).`);
+            e.statusCode = 409;
+            throw e;
+          }
+        }
+        if (prodSku) {
+          const dupProdSku = db.prepare(
+            "SELECT id, description FROM products WHERE user_id = ? AND sku = ? AND (? IS NULL OR id != ?)"
+          ).get(userId, prodSku, productId, productId) as any;
+          if (dupProdSku) {
+            const e: any = new Error(`SKU ${prodSku} já cadastrado no produto #${dupProdSku.id} (${dupProdSku.description}).`);
+            e.statusCode = 409;
+            throw e;
+          }
+        }
+        if (Array.isArray(variants)) {
+          const seenVarEans = new Set<string>();
+          const seenVarSkus = new Set<string>();
+          for (const v of variants) {
+            const vId = v.id ? parseInt(v.id) : null;
+            const vEan = String(v.barcode || '').trim();
+            const vSku = String(v.sku || '').trim();
+            if (vEan) {
+              if (seenVarEans.has(vEan)) {
+                const e: any = new Error(`EAN ${vEan} duplicado entre variações deste produto.`);
+                e.statusCode = 409;
+                throw e;
+              }
+              seenVarEans.add(vEan);
+              const dupV = db.prepare(
+                "SELECT id, sku FROM product_variants WHERE user_id = ? AND barcode = ? AND (? IS NULL OR id != ?)"
+              ).get(userId, vEan, vId, vId) as any;
+              if (dupV) {
+                const e: any = new Error(`EAN ${vEan} já cadastrado na variação #${dupV.id} (SKU ${dupV.sku}).`);
+                e.statusCode = 409;
+                throw e;
+              }
+            }
+            if (vSku) {
+              if (seenVarSkus.has(vSku)) {
+                const e: any = new Error(`SKU ${vSku} duplicado entre variações deste produto.`);
+                e.statusCode = 409;
+                throw e;
+              }
+              seenVarSkus.add(vSku);
+              const dupVSku = db.prepare(
+                "SELECT id, sku FROM product_variants WHERE user_id = ? AND sku = ? AND (? IS NULL OR id != ?)"
+              ).get(userId, vSku, vId, vId) as any;
+              if (dupVSku) {
+                const e: any = new Error(`SKU ${vSku} já cadastrado na variação #${dupVSku.id}.`);
+                e.statusCode = 409;
+                throw e;
+              }
+            }
+          }
+        }
 
         // Regra v0.4.8: na edição, preserva fotografias existentes quando o campo vier omitido/null sem remoção explícita
         const resolveImg = (incoming: any, existing: any, explicitRemove?: boolean) => {
@@ -3359,10 +3466,42 @@ async function startServer() {
       });
 
       const savedId = saveTx();
+
+      if (idemKey) {
+        erpSaveIdempotencyCache.set(idemKey, { id: Number(savedId), expiresAt: Date.now() + 120_000 });
+      }
+
+      // 5. Registro de auditoria completo (Mobile / Web)
+      try {
+        logAudit({
+          correlation_id: `prod-${savedId}-${Date.now()}`,
+          user_id: userId,
+          username: req.user?.username || 'admin',
+          role: req.user?.role || 'admin',
+          action: product.id ? (isMobileClient ? 'MOBILE_PRODUCT_UPDATE' : 'PRODUCT_UPDATE') : (isMobileClient ? 'MOBILE_PRODUCT_CREATE' : 'PRODUCT_CREATE'),
+          module: isMobileClient ? 'Produtos (Mobile)' : 'Produtos',
+          record_id: String(savedId),
+          after_state: {
+            id: savedId,
+            description: product.description,
+            sku: product.sku || null,
+            barcode: product.barcode || null,
+            variants_count: Array.isArray(variants) ? variants.length : 0,
+            origin: isMobileClient ? 'KOMBAT_MOBILE_AI' : 'WEB_ERP',
+          },
+          reason: product.id ? 'Edição de produto via ERP Save' : 'Cadastro de produto via ERP Save',
+          ip_address: req.ip,
+          user_agent: req.get('user-agent'),
+        });
+      } catch (auditErr) {
+        console.warn('[PRODUCT AUDIT WARN]', auditErr);
+      }
+
       res.json({ success: true, id: savedId });
     } catch (err: any) {
       console.error('ERRO AO SALVAR PRODUTO ERP:', err);
-      res.status(500).json({ error: err.message });
+      const status = Number(err?.statusCode) || 500;
+      res.status(status).json({ error: err.message });
     }
   });
 
