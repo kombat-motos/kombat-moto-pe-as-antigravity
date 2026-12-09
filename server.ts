@@ -3181,7 +3181,13 @@ async function startServer() {
   app.post("/api/products/erp-save", authenticateToken, (req, res) => {
     const userId = req.user!.id;
     const userRole = String(req.user?.role || '').toLowerCase();
-    const isMobileClient = String(req.headers['x-kombat-client'] || '').toLowerCase() === 'mobile';
+    const ua = String(req.get('user-agent') || '').toLowerCase();
+    const isMobileClient =
+      String(req.headers['x-kombat-client'] || '').toLowerCase() === 'mobile' ||
+      ua.includes('expo') ||
+      ua.includes('okhttp') ||
+      ua.includes('cfnetwork') ||
+      ua.includes('reactnative');
 
     // 1. Restrição de segurança v0.4.17: apenas perfil ADMIN
     if (userRole !== 'admin') {
@@ -3315,7 +3321,22 @@ async function startServer() {
         const hasVariants = (Array.isArray(variants) && variants.length > 0) ? 1 : (product.has_variants ? 1 : 0);
         
         // Se tem variações, o estoque do produto pai é a soma das variações
+        // Proteção contra alterações simultâneas de estoque (v0.4.22):
         let computedStock = Number(product.stock) || 0;
+        if (hasVariants === 0 && existingProd && product.expected_stock !== undefined && product.expected_stock !== null) {
+          const expectedStk = Number(product.expected_stock);
+          const dbStk = Number(existingProd.stock || 0);
+          if (computedStock === expectedStk) {
+            // Operador editou apenas preço/nome/foto: preserva estoque vivo do banco (evita sobrescrever venda concorrente)
+            computedStock = dbStk;
+          } else if (dbStk !== expectedStk) {
+            const e: any = new Error(
+              `Conflito de concorrência no estoque: o produto #${existingProd.id} mudou de ${expectedStk} para ${dbStk} un. durante a edição. Atualize os dados antes de salvar.`
+            );
+            e.statusCode = 409;
+            throw e;
+          }
+        }
         if (hasVariants === 1 && Array.isArray(variants)) {
           computedStock = variants.reduce((acc: number, v: any) => acc + (Number(v.stock) || 0), 0);
         }
