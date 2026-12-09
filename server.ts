@@ -1922,6 +1922,14 @@ async function startServer() {
         return next();
       }
 
+      // Rejeição de tokens legados sem token_type válido ('web' ou 'mobile') — v0.4.27
+      if (decoded.token_type !== 'web') {
+        return res.status(401).json({
+          error: "Sessão legada expirada por atualização de segurança. Por favor, realize login novamente.",
+          correlation_id: (req as any).correlationId
+        });
+      }
+
       req.user = { 
         id: user.id, 
         username: user.username,
@@ -1929,7 +1937,7 @@ async function startServer() {
         role: normalizeRole(user.role),
         custom_permissions: user.custom_permissions,
         client_type: 'web',
-        token_type: decoded.token_type || 'web'
+        token_type: 'web'
       } as any;
       next();
     } catch (err) {
@@ -3737,6 +3745,9 @@ async function startServer() {
 
   // Salvar Produto Completo ERP (com variações, aplicações, fornecedores e movimentação inicial)
   // Tabela aditiva de idempotência persistente em SQLite (v0.4.25 — sobrevive a reinicializações)
+  try {
+    db.exec("ALTER TABLE products ADD COLUMN record_version INTEGER DEFAULT 1");
+  } catch {}
   db.exec(`
     CREATE TABLE IF NOT EXISTS product_save_idempotency (
       idempotency_key TEXT PRIMARY KEY,
@@ -3818,6 +3829,19 @@ async function startServer() {
         const existingProd = productId
           ? (db.prepare("SELECT * FROM products WHERE id = ? AND user_id = ?").get(productId, userId) as any)
           : null;
+
+        // 3b. Proteção de concorrência comercial (record_version / expected_version — v0.4.27)
+        if (existingProd && product.expected_version !== undefined && product.expected_version !== null && product.expected_version !== '') {
+          const currentVer = Number(existingProd.record_version || 1);
+          const expectedVer = Number(product.expected_version);
+          if (Number.isFinite(expectedVer) && expectedVer !== currentVer) {
+            const e: any = new Error(
+              `Conflito de versão comercial: o produto #${existingProd.id} foi atualizado no ERP (versão atual ${currentVer}, rascunho na versão ${expectedVer}). Atualize os dados do ERP antes de salvar.`
+            );
+            e.statusCode = 409;
+            throw e;
+          }
+        }
 
         // 4. Proteção contra duplicidade de EAN e SKU entre produtos e variações (ignorando o próprio registro na edição)
         const prodEan = String(product.barcode || '').trim();
@@ -4099,6 +4123,10 @@ async function startServer() {
               insertSup.run(productId, sup.supplier_name, sup.supplier_code || '', Number(sup.lead_time_days) || 0, Number(sup.last_cost) || 0);
             }
           }
+        }
+
+        if (existingProd && productId) {
+          db.prepare("UPDATE products SET record_version = COALESCE(record_version, 1) + 1 WHERE id = ?").run(productId);
         }
 
         if (idemKey) {
