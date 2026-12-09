@@ -3933,6 +3933,16 @@ async function startServer() {
           req.user?.name || req.user?.username || 'Operador',
           String(reason || 'Cancelamento de venda')
         );
+        // 3.2 Cancelar Ordem de Serviço vinculada em servicos_oficina (evita O.S. órfã ativa após exclusão da venda)
+        db.prepare(`
+          UPDATE servicos_oficina
+          SET status = 'Cancelado',
+              cancelled_at = ?,
+              cancelled_by = ?,
+              cancel_reason = ?
+          WHERE (sale_id = ? OR sale_id = ?)
+            AND (status IS NULL OR status != 'Cancelado')
+        `).run(cancelCreditIso, currentUserId, String(reason || 'Cancelamento de venda'), resolvedSaleId, saleId);
         try {
           db.prepare("UPDATE agendamentos SET sale_id = NULL WHERE sale_id = ? OR sale_id = ?").run(resolvedSaleId, saleId);
         } catch (e) {}

@@ -3519,23 +3519,6 @@ export default function App() {
             </div>
           </div>
         </Modal>
-
-        {saleToDelete && (
-          <ConfirmModal
-            isOpen={!!saleToDelete}
-            title="Excluir Venda do Sistema"
-            description={`Tem certeza que deseja excluir a venda #${saleToDelete.id} (${saleToDelete.customer_name || 'Cliente Balcão'}) no valor de ${formatBRL(saleToDelete.total)}?\n\nO estoque das peças será devolvido automaticamente e eventuais lançamentos no caixa ou no contas a receber (fiado) serão estornados.`}
-            confirmText="Sim, Excluir Venda"
-            cancelText="Cancelar"
-            isDestructive={true}
-            requireReason={false}
-            loading={isDeletingSale}
-            onConfirm={(reason) => handleConfirmDeleteSale(saleToDelete, reason)}
-            onClose={() => {
-              if (!isDeletingSale) setSaleToDelete(null);
-            }}
-          />
-        )}
       </>
     );
   };
@@ -12005,6 +11988,23 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
             </form>
           </div>
         </div>
+      )}
+
+      {saleToDelete && (
+        <ConfirmModal
+          isOpen={!!saleToDelete}
+          title={saleToDelete.type === 'Oficina' ? 'Cancelar Ordem de Serviço' : 'Cancelar Venda'}
+          description={`${saleToDelete.type === 'Oficina' ? 'Ordem de Serviço' : 'Venda'}: #${saleToDelete.id}\nCliente: ${saleToDelete.customer_name || 'Cliente Balcão'}\nValor total: ${formatBRL(saleToDelete.total)}\nForma de pagamento: ${saleToDelete.payment_method || 'Não informada'}\n\nAo confirmar, o estorno financeiro será efetuado na modalidade original, as peças serão devolvidas ao estoque individual das variações e eventuais contas a receber e transações InfinitePay vinculadas serão canceladas.`}
+          confirmText="Confirmar cancelamento"
+          cancelText="Voltar"
+          isDestructive={true}
+          requireReason={true}
+          loading={isDeletingSale}
+          onConfirm={(reason) => handleConfirmDeleteSale(saleToDelete, reason)}
+          onClose={() => {
+            if (!isDeletingSale) setSaleToDelete(null);
+          }}
+        />
       )}
     </>
   );
