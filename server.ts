@@ -3620,7 +3620,7 @@ async function startServer() {
       const finalImg3 = sanitizeProductImage(image_url3);
       const finalImg4 = sanitizeProductImage(image_url4);
 
-      db.prepare("UPDATE products SET description = ?, sku = ?, barcode = ?, purchase_price = ?, sale_price = ?, sale_price_credit = ?, sale_price_wholesale = ?, stock = ?, unit = ?, image_url = ?, image_url2 = ?, image_url3 = ?, image_url4 = ?, brand = ?, application = ?, category = ?, location = ?, distributor = ?, alt_code = ? WHERE id = ? AND user_id = ?")
+      db.prepare("UPDATE products SET description = ?, sku = ?, barcode = ?, purchase_price = ?, sale_price = ?, sale_price_credit = ?, sale_price_wholesale = ?, stock = ?, unit = ?, image_url = ?, image_url2 = ?, image_url3 = ?, image_url4 = ?, brand = ?, application = ?, category = ?, location = ?, distributor = ?, alt_code = ?, record_version = COALESCE(record_version, 1) + 1 WHERE id = ? AND user_id = ?")
         .run(description, sku, barcode, purchase_price, sale_price, sale_price_credit || 0, sale_price_wholesale || 0, stock, unit, finalImg1, finalImg2, finalImg3, finalImg4, brand, application, category, location, distributor, alt_code, req.params.id, req.user!.id);
       res.json({ success: true });
     } catch (err: any) {
@@ -3648,12 +3648,12 @@ async function startServer() {
       let query = "";
       if (type === 'percent') {
         const multiplier = action === 'increase' ? (1 + (val / 100)) : (1 - (val / 100));
-        query = `UPDATE products SET ${field} = MAX(0, ROUND(${base} * ${multiplier}, 2)) WHERE user_id = ?`;
+        query = `UPDATE products SET ${field} = MAX(0, ROUND(${base} * ${multiplier}, 2)), record_version = COALESCE(record_version, 1) + 1 WHERE user_id = ?`;
       } else if (type === 'set') {
-        query = `UPDATE products SET ${field} = MAX(0, ROUND(${val}, 2)) WHERE user_id = ?`;
+        query = `UPDATE products SET ${field} = MAX(0, ROUND(${val}, 2)), record_version = COALESCE(record_version, 1) + 1 WHERE user_id = ?`;
       } else {
         const sign = action === 'increase' ? '+' : '-';
-        query = `UPDATE products SET ${field} = MAX(0, ROUND(${base} ${sign} ${val}, 2)) WHERE user_id = ?`;
+        query = `UPDATE products SET ${field} = MAX(0, ROUND(${base} ${sign} ${val}, 2)), record_version = COALESCE(record_version, 1) + 1 WHERE user_id = ?`;
       }
 
       const ids = Array.isArray(productIds) ? productIds : [];
@@ -3689,7 +3689,7 @@ async function startServer() {
         return res.status(400).json({ error: "Nenhum ID de produto válido informado." });
       }
 
-      const updateStmt = db.prepare("UPDATE products SET category = ? WHERE id = ? AND user_id = ?");
+      const updateStmt = db.prepare("UPDATE products SET category = ?, record_version = COALESCE(record_version, 1) + 1 WHERE id = ? AND user_id = ?");
       const runBatch = db.transaction((ids: number[], cat: string) => {
         let updatedCount = 0;
         for (const id of ids) {
@@ -3830,16 +3830,26 @@ async function startServer() {
           ? (db.prepare("SELECT * FROM products WHERE id = ? AND user_id = ?").get(productId, userId) as any)
           : null;
 
-        // 3b. Proteção de concorrência comercial (record_version / expected_version — v0.4.27)
-        if (existingProd && product.expected_version !== undefined && product.expected_version !== null && product.expected_version !== '') {
-          const currentVer = Number(existingProd.record_version || 1);
-          const expectedVer = Number(product.expected_version);
-          if (Number.isFinite(expectedVer) && expectedVer !== currentVer) {
+        // 3b. Proteção de concorrência comercial (record_version / expected_version — v0.4.27+)
+        if (existingProd) {
+          const hasExpectedVer = product.expected_version !== undefined && product.expected_version !== null && product.expected_version !== '';
+          if (isMobileClient && !hasExpectedVer) {
             const e: any = new Error(
-              `Conflito de versão comercial: o produto #${existingProd.id} foi atualizado no ERP (versão atual ${currentVer}, rascunho na versão ${expectedVer}). Atualize os dados do ERP antes de salvar.`
+              `Rascunho legado sem versão comercial (expected_version) para o produto #${existingProd.id}. Reabra os dados atualizados pelo Catálogo ERP antes de salvar.`
             );
             e.statusCode = 409;
             throw e;
+          }
+          if (hasExpectedVer) {
+            const currentVer = Number(existingProd.record_version || 1);
+            const expectedVer = Number(product.expected_version);
+            if (Number.isFinite(expectedVer) && expectedVer !== currentVer) {
+              const e: any = new Error(
+                `Conflito de versão comercial: o produto #${existingProd.id} foi atualizado no ERP (versão atual ${currentVer}, rascunho na versão ${expectedVer}). Atualize os dados do ERP antes de salvar.`
+              );
+              e.statusCode = 409;
+              throw e;
+            }
           }
         }
 
@@ -4204,7 +4214,11 @@ async function startServer() {
         params.push(...updates.variantIds);
       }
 
-      db.prepare(sql).run(...params);
+      const runVariantBatchTx = db.transaction(() => {
+        db.prepare(sql).run(...params);
+        db.prepare("UPDATE products SET record_version = COALESCE(record_version, 1) + 1 WHERE id = ? AND user_id = ?").run(productId, userId);
+      });
+      runVariantBatchTx();
       res.json({ success: true });
     } catch (err: any) {
       console.error('ERRO NA ATUALIZAÇÃO EM LOTE DE VARIAÇÕES:', err);
