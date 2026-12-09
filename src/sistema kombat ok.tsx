@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useDeferredValue, useMemo, useCallback } from 'react';
+import { MobileDevicesSettingsPanel } from './components/settings/MobileDevicesSettingsPanel';
 import {
   LayoutDashboard,
   Users,
@@ -20,6 +21,7 @@ import {
   Printer,
   Settings,
   Settings2,
+  Smartphone,
   Sparkles,
   Wrench,
   Wallet,
@@ -695,7 +697,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('dashboard');
   const [isSidebarOpen, setIsSidebarOpen] = useState(window.innerWidth > 1024);
 
-  const [settingsActiveSection, setSettingsActiveSection] = useState<'usuarios' | 'empresa' | 'backup'>('usuarios');
+  const [settingsActiveSection, setSettingsActiveSection] = useState<'usuarios' | 'empresa' | 'backup' | 'mobile'>('usuarios');
 
   const normalizeFrontendRole = (role?: string): string => {
     if (!role) return 'ADMIN';
@@ -7347,7 +7349,26 @@ Busque as informações da placa: ${plate} no site https://buscaplacas.com.br/ e
           <Settings size={16} />
           <span>Backup & Cache</span>
         </button>
+
+        <button
+          onClick={() => setSettingsActiveSection('mobile')}
+          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl transition-all ${
+            settingsActiveSection === 'mobile'
+              ? 'bg-rose-600 text-white shadow-md shadow-rose-200 dark:shadow-none'
+              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-200/60 dark:hover:bg-slate-800'
+          }`}
+        >
+          <Smartphone size={16} />
+          <span>Dispositivos Mobile</span>
+        </button>
       </div>
+
+      {/* 0. Dispositivos Mobile (Pareamento e Dupla Trava v0.4.26) */}
+      {settingsActiveSection === 'mobile' && (
+        <div className="bg-slate-950/90 p-6 rounded-3xl shadow-sm border border-slate-800 animate-fadeIn">
+          <MobileDevicesSettingsPanel />
+        </div>
+      )}
 
       {/* 1. Gestão Completa de Usuários e Permissões (RBAC) */}
       {settingsActiveSection === 'usuarios' && (

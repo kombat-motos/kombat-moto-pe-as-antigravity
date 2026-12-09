@@ -1659,6 +1659,157 @@ async function startServer() {
     throw e;
   }
 
+  // =========================================================================
+  // SEGURANÇA DEFINITIVA MOBILE v0.4.26 — SESSÕES AUTORIZADAS, PAREAMENTO E TRAVA DUPLA
+  // =========================================================================
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS mobile_authorized_sessions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      jti TEXT NOT NULL UNIQUE,
+      user_id INTEGER NOT NULL,
+      username TEXT NOT NULL,
+      device_label TEXT NOT NULL,
+      scopes TEXT NOT NULL DEFAULT 'products:read,products:write',
+      status TEXT NOT NULL DEFAULT 'ACTIVE',
+      expires_at TEXT NOT NULL,
+      created_by INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      last_used_at TEXT,
+      revoked_at TEXT,
+      revoked_by INTEGER,
+      revoke_reason TEXT
+    );
+    CREATE TABLE IF NOT EXISTS mobile_pairing_codes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      code_hash TEXT NOT NULL UNIQUE,
+      device_label TEXT NOT NULL,
+      scopes TEXT NOT NULL DEFAULT 'products:read,products:write',
+      created_by INTEGER NOT NULL,
+      target_user_id INTEGER NOT NULL,
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      used_jti TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS mobile_security_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_by INTEGER,
+      updated_at TEXT NOT NULL
+    );
+  `);
+
+  const envNameBoot = String(process.env.RAILWAY_ENVIRONMENT_NAME || 'staging').toLowerCase();
+  const defaultMobileWrite = envNameBoot === 'production' ? 'false' : 'true';
+  db.prepare(`
+    INSERT OR IGNORE INTO mobile_security_settings (key, value, updated_by, updated_at)
+    VALUES ('mobile_product_write_enabled', ?, 0, ?)
+  `).run(defaultMobileWrite, new Date().toISOString());
+
+  const getMobileProductWriteSetting = (): boolean => {
+    const row = db.prepare("SELECT value FROM mobile_security_settings WHERE key = 'mobile_product_write_enabled'").get() as any;
+    return String(row?.value || 'false').toLowerCase() === 'true';
+  };
+
+  const pairingAttemptsMap = new Map<string, { count: number; resetAt: number }>();
+  const checkPairingRateLimit = (ip: string): { allowed: boolean; retryAfter?: number } => {
+    const now = Date.now();
+    const entry = pairingAttemptsMap.get(ip);
+    if (!entry || now > entry.resetAt) {
+      return { allowed: true };
+    }
+    if (entry.count >= 5) {
+      return { allowed: false, retryAfter: Math.ceil((entry.resetAt - now) / 1000) };
+    }
+    return { allowed: true };
+  };
+  const recordFailedPairingAttempt = (ip: string) => {
+    const now = Date.now();
+    const entry = pairingAttemptsMap.get(ip);
+    if (!entry || now > entry.resetAt) {
+      pairingAttemptsMap.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });
+    } else {
+      entry.count += 1;
+      pairingAttemptsMap.set(ip, entry);
+    }
+  };
+  const resetPairingAttempts = (ip: string) => pairingAttemptsMap.delete(ip);
+
+  // Política default-deny para sessões Mobile: apenas rotas explicitamente permitidas
+  const isMobileRouteAllowed = (method: string, path: string, scopes: string[]): boolean => {
+    const m = method.toUpperCase();
+    const p = path.split('?')[0];
+
+    // Status e logout da própria sessão Mobile
+    if (m === 'GET' && (p === '/api/auth/me' || p === '/api/mobile/status')) return true;
+    if (m === 'POST' && p === '/api/mobile/logout') return true;
+
+    // Leitura de catálogo, detalhes, categorias, variações e fotos
+    if (scopes.includes('products:read')) {
+      if (m === 'GET' && (
+        p === '/api/products' ||
+        p === '/api/products/search' ||
+        p === '/api/products/categories' ||
+        p === '/api/categories' ||
+        /^\/api\/products\/\d+$/.test(p) ||
+        /^\/api\/products\/\d+\/details$/.test(p) ||
+        /^\/api\/products\/barcode\/[^/]+$/.test(p)
+      )) return true;
+
+      // Verificação de duplicidades e análise inteligente Ozzy AI
+      if (m === 'POST' && (
+        p === '/api/products/check-duplicates' ||
+        p.startsWith('/api/ai/')
+      )) return true;
+    }
+
+    // Cadastro e edição de produtos (sujeito também à dupla trava em /api/products/erp-save)
+    if (scopes.includes('products:write') && m === 'POST' && p === '/api/products/erp-save') {
+      return true;
+    }
+
+    return false;
+  };
+
+  // Middleware Global Default-Deny para qualquer requisição /api com token Mobile
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    const authHeader = req.headers['authorization'];
+    const headerToken = authHeader ? authHeader.split(' ')[1] : undefined;
+    const validHeaderToken = (headerToken && headerToken !== 'null' && headerToken !== 'undefined') ? headerToken : undefined;
+    const token = validHeaderToken || req.cookies?.auth_token;
+    if (!token) return next();
+
+    try {
+      const decoded = jwt.verify(token, JWT_SECRET) as any;
+      if (decoded?.token_type !== 'mobile') return next();
+
+      const jti = String(decoded.jti || '').trim();
+      const mSession = jti
+        ? (db.prepare("SELECT * FROM mobile_authorized_sessions WHERE jti = ?").get(jti) as any)
+        : null;
+
+      if (!mSession || mSession.status !== 'ACTIVE' || new Date(mSession.expires_at).getTime() <= Date.now()) {
+        return res.status(401).json({
+          error: "Sessão Mobile revogada ou expirada. Solicite um novo pareamento no ERP."
+        });
+      }
+
+      const serverScopes = String(mSession.scopes || '')
+        .split(',')
+        .map((s: string) => s.trim())
+        .filter(Boolean);
+
+      if (!isMobileRouteAllowed(req.method, req.originalUrl || req.path, serverScopes)) {
+        return res.status(403).json({
+          error: "Acesso negado: esta operação não é permitida para sessões Mobile."
+        });
+      }
+      return next();
+    } catch {
+      return next();
+    }
+  });
+
   // Middleware de Autenticação Estrita JWT (SEM BYPASS ANÔNIMO)
   const authenticateToken = (req: Request, res: Response, next: NextFunction) => {
     const authHeader = req.headers['authorization'];
@@ -1696,13 +1847,98 @@ async function startServer() {
         });
       }
 
+      // Validação estrita de Sessão Mobile (server-side jti + status + expiração + default-deny)
+      if (decoded.token_type === 'mobile') {
+        const jti = String(decoded.jti || '').trim();
+        if (!jti) {
+          return res.status(401).json({
+            error: "Sessão Mobile inválida (identificador ausente).",
+            correlation_id: (req as any).correlationId
+          });
+        }
+        const mSession = db.prepare(
+          "SELECT * FROM mobile_authorized_sessions WHERE jti = ?"
+        ).get(jti) as any;
+
+        if (!mSession || mSession.status !== 'ACTIVE') {
+          return res.status(401).json({
+            error: "Sessão Mobile revogada pelo administrador. Solicite um novo pareamento.",
+            correlation_id: (req as any).correlationId
+          });
+        }
+        if (new Date(mSession.expires_at).getTime() <= Date.now()) {
+          return res.status(401).json({
+            error: "Sessão Mobile expirada. Solicite um novo pareamento no ERP.",
+            correlation_id: (req as any).correlationId
+          });
+        }
+
+        const serverScopes = String(mSession.scopes || '')
+          .split(',')
+          .map((s: string) => s.trim())
+          .filter(Boolean);
+
+        // Atualiza último acesso (best-effort)
+        try {
+          db.prepare("UPDATE mobile_authorized_sessions SET last_used_at = ? WHERE jti = ?")
+            .run(new Date().toISOString(), jti);
+        } catch {}
+
+        // Política default-deny para Mobile: bloqueia Financeiro, PDV, O.S., Caixa, Exclusões, Admin, etc.
+        if (!isMobileRouteAllowed(req.method, req.originalUrl || req.path, serverScopes)) {
+          logAudit({
+            correlation_id: (req as any).correlationId,
+            user_id: user.id,
+            username: user.username,
+            role: normalizeRole(user.role),
+            action: 'MOBILE_SCOPE_DENIED',
+            entity: 'mobile_security',
+            entity_id: jti,
+            details: {
+              method: req.method,
+              path: (req.originalUrl || req.path).split('?')[0],
+              device_label: mSession.device_label,
+              scopes: serverScopes
+            }
+          });
+          return res.status(403).json({
+            error: "Acesso negado: esta operação não é permitida para sessões Mobile.",
+            correlation_id: (req as any).correlationId
+          });
+        }
+
+        req.user = {
+          id: user.id,
+          username: user.username,
+          name: user.name || user.username,
+          role: normalizeRole(user.role),
+          custom_permissions: user.custom_permissions,
+          client_type: 'mobile',
+          token_type: 'mobile',
+          jti,
+          device_label: mSession.device_label,
+          mobile_scopes: serverScopes
+        } as any;
+        return next();
+      }
+
+      // Rejeição de tokens legados sem token_type válido ('web' ou 'mobile') — v0.4.27
+      if (decoded.token_type !== 'web') {
+        return res.status(401).json({
+          error: "Sessão legada expirada por atualização de segurança. Por favor, realize login novamente.",
+          correlation_id: (req as any).correlationId
+        });
+      }
+
       req.user = { 
         id: user.id, 
         username: user.username,
         name: user.name || user.username,
         role: normalizeRole(user.role),
-        custom_permissions: user.custom_permissions
-      };
+        custom_permissions: user.custom_permissions,
+        client_type: 'web',
+        token_type: 'web'
+      } as any;
       next();
     } catch (err) {
       return res.status(401).json({ 
@@ -1924,6 +2160,31 @@ async function startServer() {
     const { username, password } = req.body;
     if (!username || !password) return res.status(400).json({ error: "Usuário e senha obrigatórios" });
 
+    // Separação estrita Web vs Mobile: o aplicativo Mobile não pode obter um JWT Web irrestrito
+    const uaLogin = String(req.get('user-agent') || '').toLowerCase();
+    const isMobileLoginAttempt =
+      String(req.headers['x-kombat-client'] || '').toLowerCase() === 'mobile' ||
+      String(req.body?.client_type || '').toLowerCase() === 'mobile' ||
+      uaLogin.includes('expo') ||
+      uaLogin.includes('reactnative') ||
+      uaLogin.includes('okhttp') ||
+      uaLogin.includes('cfnetwork');
+
+    if (isMobileLoginAttempt) {
+      logAudit({
+        correlation_id: (req as any).correlationId,
+        user_id: null,
+        username: String(username),
+        role: 'MOBILE',
+        action: 'MOBILE_WEB_LOGIN_BLOCKED',
+        entity: 'mobile_security',
+        details: { ip: clientIp }
+      });
+      return res.status(403).json({
+        error: "Acesso Mobile requer pareamento seguro autorizado pelo administrador em Configurações → Dispositivos Mobile."
+      });
+    }
+
     const user = db.prepare("SELECT * FROM users WHERE username = ?").get(username) as any;
 
     if (!user || !(await bcrypt.compare(password, user.password))) {
@@ -1941,7 +2202,7 @@ async function startServer() {
     const normRole = normalizeRole(user.role);
     const sessionVersion = user.session_version || 1;
     const token = jwt.sign(
-      { id: user.id, username: user.username, role: normRole, sv: sessionVersion }, 
+      { id: user.id, username: user.username, role: normRole, sv: sessionVersion, token_type: 'web' }, 
       JWT_SECRET, 
       { expiresIn: "90d" }
     );
@@ -1994,6 +2255,313 @@ async function startServer() {
   app.post("/api/auth/logout", (req, res) => {
     res.clearCookie("auth_token");
     res.json({ success: true });
+  });
+
+  // =========================================================================
+  // ROTAS DE PAREAMENTO E GERENCIAMENTO DE DISPOSITIVOS MOBILE (v0.4.26)
+  // =========================================================================
+
+  // 1. Admin gera código de pareamento temporário (5 min, uso único)
+  app.post("/api/admin/mobile/pairing-codes", authenticateToken, requireAdmin, (req, res) => {
+    try {
+      const deviceLabel = String(req.body?.device_label || 'Dispositivo Mobile').trim().slice(0, 80);
+      const allowWrite = req.body?.allow_write !== false;
+      const scopes = allowWrite ? 'products:read,products:write' : 'products:read';
+
+      // Código legível de uso único (nunca salvo em texto puro, nem nos logs)
+      const rawPart1 = crypto.randomBytes(2).toString('hex').toUpperCase();
+      const rawPart2 = crypto.randomBytes(2).toString('hex').toUpperCase();
+      const plainCode = `KMB-${rawPart1}-${rawPart2}`;
+      const codeHash = crypto.createHash('sha256').update(plainCode).digest('hex');
+
+      const now = new Date();
+      const expiresAt = new Date(now.getTime() + 5 * 60 * 1000).toISOString();
+
+      db.prepare(`
+        INSERT INTO mobile_pairing_codes (
+          code_hash, device_label, scopes, created_by, target_user_id, expires_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(codeHash, deviceLabel, scopes, req.user!.id, req.user!.id, expiresAt, now.toISOString());
+
+      logAudit({
+        correlation_id: (req as any).correlationId,
+        user_id: req.user!.id,
+        username: req.user!.username,
+        role: req.user!.role,
+        action: 'MOBILE_PAIRING_CODE_CREATED',
+        module: 'Dispositivos Mobile',
+        details: { device_label: deviceLabel, scopes, expires_at: expiresAt }
+      });
+
+      return res.status(201).json({
+        code: plainCode,
+        device_label: deviceLabel,
+        scopes: scopes.split(','),
+        expires_at: expiresAt
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: "Erro ao gerar código de pareamento." });
+    }
+  });
+
+  // 2. Aplicativo Mobile troca código temporário de uso único por sessão JWT Mobile com jti
+  app.post("/api/mobile/pair", (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const rate = checkPairingRateLimit(clientIp);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfter || 900));
+      return res.status(429).json({
+        error: `Muitas tentativas de pareamento. Aguarde ${rate.retryAfter} segundos.`
+      });
+    }
+
+    const rawCode = String(req.body?.code || '').trim().toUpperCase();
+    if (!rawCode || rawCode.length < 6) {
+      recordFailedPairingAttempt(clientIp);
+      return res.status(400).json({ error: "Código de pareamento inválido." });
+    }
+
+    const codeHash = crypto.createHash('sha256').update(rawCode).digest('hex');
+    const nowIso = new Date().toISOString();
+
+    try {
+      const pairTx = db.transaction(() => {
+        const record = db.prepare(
+          "SELECT * FROM mobile_pairing_codes WHERE code_hash = ?"
+        ).get(codeHash) as any;
+
+        if (!record) {
+          return { error: "Código de pareamento inválido.", status: 401 };
+        }
+        if (record.used_at) {
+          return { error: "Código de pareamento já utilizado. Gere um novo código no ERP.", status: 409 };
+        }
+        if (new Date(record.expires_at).getTime() <= Date.now()) {
+          return { error: "Código de pareamento expirado. Gere um novo código no ERP.", status: 410 };
+        }
+
+        const targetUser = db.prepare(
+          "SELECT id, name, username, role, active, session_version FROM users WHERE id = ?"
+        ).get(record.target_user_id) as any;
+
+        if (!targetUser || targetUser.active === 0) {
+          return { error: "Usuário autorizador inativo.", status: 403 };
+        }
+
+        const jti = crypto.randomUUID();
+        const sessionExpiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+        const finalDeviceLabel = String(req.body?.device_label || record.device_label || 'Dispositivo Mobile').trim().slice(0, 80);
+
+        // Consome o código atomicamente (uso único)
+        const upd = db.prepare(
+          "UPDATE mobile_pairing_codes SET used_at = ?, used_jti = ? WHERE id = ? AND used_at IS NULL"
+        ).run(nowIso, jti, record.id);
+        if (upd.changes !== 1) {
+          return { error: "Código de pareamento já utilizado.", status: 409 };
+        }
+
+        // Cria sessão Mobile controlada pelo servidor (ignora qualquer scope/role enviado pelo cliente)
+        db.prepare(`
+          INSERT INTO mobile_authorized_sessions (
+            jti, user_id, username, device_label, scopes, status, expires_at, created_by, created_at, last_used_at
+          ) VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?)
+        `).run(
+          jti,
+          targetUser.id,
+          targetUser.username,
+          finalDeviceLabel,
+          record.scopes,
+          sessionExpiresAt,
+          record.created_by,
+          nowIso,
+          nowIso
+        );
+
+        const normRole = normalizeRole(targetUser.role);
+        const token = jwt.sign(
+          {
+            id: targetUser.id,
+            username: targetUser.username,
+            role: normRole,
+            sv: targetUser.session_version || 1,
+            token_type: 'mobile',
+            jti
+          },
+          JWT_SECRET,
+          { expiresIn: "30d" }
+        );
+
+        return {
+          status: 200,
+          token,
+          session: {
+            jti,
+            device_label: finalDeviceLabel,
+            scopes: String(record.scopes).split(','),
+            expires_at: sessionExpiresAt,
+            user: {
+              id: targetUser.id,
+              username: targetUser.username,
+              name: targetUser.name || targetUser.username,
+              role: normRole
+            }
+          }
+        };
+      });
+
+      const result = pairTx() as any;
+      if (result.error) {
+        recordFailedPairingAttempt(clientIp);
+        return res.status(result.status || 400).json({ error: result.error });
+      }
+
+      resetPairingAttempts(clientIp);
+      logAudit({
+        correlation_id: (req as any).correlationId,
+        user_id: result.session.user.id,
+        username: result.session.user.username,
+        role: result.session.user.role,
+        action: 'MOBILE_DEVICE_PAIRED',
+        module: 'Dispositivos Mobile',
+        entity_id: result.session.jti,
+        details: {
+          device_label: result.session.device_label,
+          scopes: result.session.scopes,
+          expires_at: result.session.expires_at
+        }
+      });
+
+      return res.json({
+        token: result.token,
+        session: result.session
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: "Erro interno ao parear dispositivo." });
+    }
+  });
+
+  // 3. Status da sessão Mobile atual
+  app.get("/api/mobile/status", authenticateToken, (req, res) => {
+    const envName = String(process.env.RAILWAY_ENVIRONMENT_NAME || 'staging').toLowerCase();
+    const settingEnabled = getMobileProductWriteSetting();
+    const envEnabled = envName !== 'production' || process.env.MOBILE_PROD_PRODUCT_WRITE_ENABLED === 'true';
+    const userAny = req.user as any;
+    const scopes: string[] = Array.isArray(userAny?.mobile_scopes) ? userAny.mobile_scopes : [];
+
+    return res.json({
+      authenticated: true,
+      token_type: userAny?.token_type || 'web',
+      device_label: userAny?.device_label || null,
+      scopes,
+      environment: envName,
+      mobile_product_write_enabled: settingEnabled,
+      env_prod_write_enabled: process.env.MOBILE_PROD_PRODUCT_WRITE_ENABLED === 'true',
+      can_write_products:
+        userAny?.token_type === 'mobile'
+          ? scopes.includes('products:write') && settingEnabled && envEnabled
+          : normalizeRole(req.user?.role) === 'ADMIN'
+    });
+  });
+
+  // 4. Logout do próprio dispositivo Mobile (revoga a própria sessão)
+  app.post("/api/mobile/logout", authenticateToken, (req, res) => {
+    const userAny = req.user as any;
+    if (userAny?.token_type === 'mobile' && userAny?.jti) {
+      db.prepare(`
+        UPDATE mobile_authorized_sessions
+        SET status = 'REVOKED', revoked_at = ?, revoked_by = ?, revoke_reason = 'Logout realizado pelo dispositivo'
+        WHERE jti = ?
+      `).run(new Date().toISOString(), req.user!.id, userAny.jti);
+    }
+    return res.json({ success: true });
+  });
+
+  // 5. Admin lista dispositivos Mobile e estado das travas administrativas
+  app.get("/api/admin/mobile/devices", authenticateToken, requireAdmin, (req, res) => {
+    const rows = db.prepare(`
+      SELECT id, jti, user_id, username, device_label, scopes, status, expires_at, created_by, created_at, last_used_at, revoked_at, revoked_by, revoke_reason
+      FROM mobile_authorized_sessions
+      ORDER BY created_at DESC
+    `).all() as any[];
+
+    const nowMs = Date.now();
+    const devices = rows.map((r) => {
+      let computedStatus = 'ATIVO';
+      if (r.status === 'REVOKED') computedStatus = 'REVOGADO';
+      else if (new Date(r.expires_at).getTime() <= nowMs) computedStatus = 'EXPIRADO';
+      return {
+        ...r,
+        scopes: String(r.scopes || '').split(',').filter(Boolean),
+        computed_status: computedStatus
+      };
+    });
+
+    const envName = String(process.env.RAILWAY_ENVIRONMENT_NAME || 'staging').toLowerCase();
+    return res.json({
+      devices,
+      environment: envName,
+      mobile_product_write_enabled: getMobileProductWriteSetting(),
+      env_prod_write_enabled: process.env.MOBILE_PROD_PRODUCT_WRITE_ENABLED === 'true'
+    });
+  });
+
+  // 6. Admin revoga dispositivo Mobile imediatamente
+  app.post("/api/admin/mobile/devices/:jti/revoke", authenticateToken, requireAdmin, (req, res) => {
+    const jti = String(req.params.jti || '').trim();
+    const reason = String(req.body?.reason || 'Revogado pelo administrador').trim().slice(0, 200);
+    const existing = db.prepare("SELECT * FROM mobile_authorized_sessions WHERE jti = ?").get(jti) as any;
+    if (!existing) {
+      return res.status(404).json({ error: "Dispositivo não encontrado." });
+    }
+
+    const nowIso = new Date().toISOString();
+    db.prepare(`
+      UPDATE mobile_authorized_sessions
+      SET status = 'REVOKED', revoked_at = ?, revoked_by = ?, revoke_reason = ?
+      WHERE jti = ?
+    `).run(nowIso, req.user!.id, reason, jti);
+
+    logAudit({
+      correlation_id: (req as any).correlationId,
+      user_id: req.user!.id,
+      username: req.user!.username,
+      role: req.user!.role,
+      action: 'MOBILE_DEVICE_REVOKED',
+      module: 'Dispositivos Mobile',
+      entity_id: jti,
+      details: { device_label: existing.device_label, reason }
+    });
+
+    return res.json({ success: true, jti, status: 'REVOKED' });
+  });
+
+  // 7. Admin alterna a trava administrativa de cadastro/edição Mobile sem reiniciar o servidor
+  app.put("/api/admin/mobile/settings", authenticateToken, requireAdmin, (req, res) => {
+    const enabled = Boolean(req.body?.mobile_product_write_enabled);
+    const reason = String(req.body?.reason || '').trim().slice(0, 200);
+    const nowIso = new Date().toISOString();
+
+    db.prepare(`
+      INSERT INTO mobile_security_settings (key, value, updated_by, updated_at)
+      VALUES ('mobile_product_write_enabled', ?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at
+    `).run(enabled ? 'true' : 'false', req.user!.id, nowIso);
+
+    logAudit({
+      correlation_id: (req as any).correlationId,
+      user_id: req.user!.id,
+      username: req.user!.username,
+      role: req.user!.role,
+      action: 'MOBILE_SETTINGS_UPDATED',
+      module: 'Dispositivos Mobile',
+      details: { mobile_product_write_enabled: enabled, reason }
+    });
+
+    return res.json({
+      success: true,
+      mobile_product_write_enabled: enabled,
+      env_prod_write_enabled: process.env.MOBILE_PROD_PRODUCT_WRITE_ENABLED === 'true'
+    });
   });
 
   app.get("/api/auth/me", authenticateToken, (req, res) => {
@@ -3052,7 +3620,7 @@ async function startServer() {
       const finalImg3 = sanitizeProductImage(image_url3);
       const finalImg4 = sanitizeProductImage(image_url4);
 
-      db.prepare("UPDATE products SET description = ?, sku = ?, barcode = ?, purchase_price = ?, sale_price = ?, sale_price_credit = ?, sale_price_wholesale = ?, stock = ?, unit = ?, image_url = ?, image_url2 = ?, image_url3 = ?, image_url4 = ?, brand = ?, application = ?, category = ?, location = ?, distributor = ?, alt_code = ? WHERE id = ? AND user_id = ?")
+      db.prepare("UPDATE products SET description = ?, sku = ?, barcode = ?, purchase_price = ?, sale_price = ?, sale_price_credit = ?, sale_price_wholesale = ?, stock = ?, unit = ?, image_url = ?, image_url2 = ?, image_url3 = ?, image_url4 = ?, brand = ?, application = ?, category = ?, location = ?, distributor = ?, alt_code = ?, record_version = COALESCE(record_version, 1) + 1 WHERE id = ? AND user_id = ?")
         .run(description, sku, barcode, purchase_price, sale_price, sale_price_credit || 0, sale_price_wholesale || 0, stock, unit, finalImg1, finalImg2, finalImg3, finalImg4, brand, application, category, location, distributor, alt_code, req.params.id, req.user!.id);
       res.json({ success: true });
     } catch (err: any) {
@@ -3080,12 +3648,12 @@ async function startServer() {
       let query = "";
       if (type === 'percent') {
         const multiplier = action === 'increase' ? (1 + (val / 100)) : (1 - (val / 100));
-        query = `UPDATE products SET ${field} = MAX(0, ROUND(${base} * ${multiplier}, 2)) WHERE user_id = ?`;
+        query = `UPDATE products SET ${field} = MAX(0, ROUND(${base} * ${multiplier}, 2)), record_version = COALESCE(record_version, 1) + 1 WHERE user_id = ?`;
       } else if (type === 'set') {
-        query = `UPDATE products SET ${field} = MAX(0, ROUND(${val}, 2)) WHERE user_id = ?`;
+        query = `UPDATE products SET ${field} = MAX(0, ROUND(${val}, 2)), record_version = COALESCE(record_version, 1) + 1 WHERE user_id = ?`;
       } else {
         const sign = action === 'increase' ? '+' : '-';
-        query = `UPDATE products SET ${field} = MAX(0, ROUND(${base} ${sign} ${val}, 2)) WHERE user_id = ?`;
+        query = `UPDATE products SET ${field} = MAX(0, ROUND(${base} ${sign} ${val}, 2)), record_version = COALESCE(record_version, 1) + 1 WHERE user_id = ?`;
       }
 
       const ids = Array.isArray(productIds) ? productIds : [];
@@ -3121,7 +3689,7 @@ async function startServer() {
         return res.status(400).json({ error: "Nenhum ID de produto válido informado." });
       }
 
-      const updateStmt = db.prepare("UPDATE products SET category = ? WHERE id = ? AND user_id = ?");
+      const updateStmt = db.prepare("UPDATE products SET category = ?, record_version = COALESCE(record_version, 1) + 1 WHERE id = ? AND user_id = ?");
       const runBatch = db.transaction((ids: number[], cat: string) => {
         let updatedCount = 0;
         for (const id of ids) {
@@ -3176,20 +3744,187 @@ async function startServer() {
   });
 
   // Salvar Produto Completo ERP (com variações, aplicações, fornecedores e movimentação inicial)
+  // Tabela aditiva de idempotência persistente em SQLite (v0.4.25 — sobrevive a reinicializações)
+  try {
+    db.exec("ALTER TABLE products ADD COLUMN record_version INTEGER DEFAULT 1");
+  } catch {}
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS product_save_idempotency (
+      idempotency_key TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      environment TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      saved_product_id INTEGER NOT NULL,
+      created_at TEXT NOT NULL
+    )
+  `);
+
   app.post("/api/products/erp-save", authenticateToken, (req, res) => {
     const userId = req.user!.id;
+    const userRole = String(req.user?.role || '').toLowerCase();
+    const envName = String(process.env.RAILWAY_ENVIRONMENT_NAME || 'staging').toLowerCase();
+    const userAny = req.user as any;
+    const isMobileSession = userAny?.token_type === 'mobile';
+    const mobileScopes: string[] = Array.isArray(userAny?.mobile_scopes) ? userAny.mobile_scopes : [];
+
+    // 1. Restrição de segurança v0.4.17+: apenas perfil ADMIN (ou sessão Mobile autorizada por ADMIN)
+    if (userRole !== 'admin') {
+      return res.status(403).json({
+        error: "Acesso negado: apenas usuários com perfil ADMIN podem cadastrar ou editar produtos por esta rota."
+      });
+    }
+
+    // 2. Dupla trava administrativa + permissão server-side para sessões Mobile (v0.4.26)
+    if (isMobileSession) {
+      if (!mobileScopes.includes('products:write')) {
+        return res.status(403).json({
+          error: "Sessão Mobile sem permissão products:write. Solicite autorização ao administrador."
+        });
+      }
+      const adminSettingEnabled = getMobileProductWriteSetting();
+      if (!adminSettingEnabled) {
+        return res.status(403).json({
+          error: "Gravação de produtos pelo Mobile está desativada nas configurações administrativas do ERP."
+        });
+      }
+      if (envName === 'production' && process.env.MOBILE_PROD_PRODUCT_WRITE_ENABLED !== 'true') {
+        return res.status(403).json({
+          error: "Gravação de produtos pelo KOMBAT MOBILE AI em produção está desativada por segurança no servidor (MOBILE_PROD_PRODUCT_WRITE_ENABLED)."
+        });
+      }
+    }
+
+    // Para compatibilidade de concorrência de estoque (expected_stock obrigatório em edições Mobile)
+    const isMobileClient = isMobileSession;
+
     const { product, variants, applications, suppliers } = req.body;
 
     if (!product || !product.description) {
       return res.status(400).json({ error: "Descrição do produto é obrigatória" });
     }
 
+    // 3. Idempotência persistente em SQLite (v0.4.25): vinculada a user_id + ambiente + SHA-256 do payload
+    const idemHeader = String(req.headers['x-idempotency-key'] || '').trim();
+    const idemKey = idemHeader ? `${envName}:${userId}:${idemHeader}` : '';
+    const requestHash = idemKey
+      ? crypto.createHash('sha256').update(JSON.stringify({ product, variants: variants || [], applications: applications || [], suppliers: suppliers || [] })).digest('hex')
+      : '';
+
     try {
       const saveTx = db.transaction(() => {
+        if (idemKey) {
+          const existingIdem = db.prepare(
+            "SELECT user_id, request_hash, saved_product_id FROM product_save_idempotency WHERE idempotency_key = ?"
+          ).get(idemKey) as any;
+          if (existingIdem) {
+            if (Number(existingIdem.user_id) === Number(userId) && existingIdem.request_hash === requestHash) {
+              return { id: Number(existingIdem.saved_product_id), idempotent_replay: true };
+            }
+            const e: any = new Error("Chave de idempotência já utilizada anteriormente com conteúdo diferente.");
+            e.statusCode = 409;
+            throw e;
+          }
+        }
         let productId = product.id ? parseInt(product.id) : null;
         const existingProd = productId
           ? (db.prepare("SELECT * FROM products WHERE id = ? AND user_id = ?").get(productId, userId) as any)
           : null;
+
+        // 3b. Proteção de concorrência comercial (record_version / expected_version — v0.4.27+)
+        if (existingProd) {
+          const hasExpectedVer = product.expected_version !== undefined && product.expected_version !== null && product.expected_version !== '';
+          if (isMobileClient && !hasExpectedVer) {
+            const e: any = new Error(
+              `Rascunho legado sem versão comercial (expected_version) para o produto #${existingProd.id}. Reabra os dados atualizados pelo Catálogo ERP antes de salvar.`
+            );
+            e.statusCode = 409;
+            throw e;
+          }
+          if (hasExpectedVer) {
+            const currentVer = Number(existingProd.record_version || 1);
+            const expectedVer = Number(product.expected_version);
+            if (Number.isFinite(expectedVer) && expectedVer !== currentVer) {
+              const e: any = new Error(
+                `Conflito de versão comercial: o produto #${existingProd.id} foi atualizado no ERP (versão atual ${currentVer}, rascunho na versão ${expectedVer}). Atualize os dados do ERP antes de salvar.`
+              );
+              e.statusCode = 409;
+              throw e;
+            }
+          }
+        }
+
+        // 4. Proteção contra duplicidade de EAN e SKU entre produtos e variações (ignorando o próprio registro na edição)
+        const prodEan = String(product.barcode || '').trim();
+        const prodSku = String(product.sku || '').trim();
+        if (prodEan) {
+          const dupProdEan = db.prepare(
+            "SELECT id, description FROM products WHERE user_id = ? AND barcode = ? AND (? IS NULL OR id != ?)"
+          ).get(userId, prodEan, productId, productId) as any;
+          if (dupProdEan) {
+            const e: any = new Error(`EAN ${prodEan} já cadastrado no produto #${dupProdEan.id} (${dupProdEan.description}).`);
+            e.statusCode = 409;
+            throw e;
+          }
+          const dupVarEan = db.prepare(
+            "SELECT id, product_id, sku FROM product_variants WHERE user_id = ? AND barcode = ? AND (? IS NULL OR product_id != ?)"
+          ).get(userId, prodEan, productId, productId) as any;
+          if (dupVarEan) {
+            const e: any = new Error(`EAN ${prodEan} já cadastrado na variação #${dupVarEan.id} (SKU ${dupVarEan.sku}).`);
+            e.statusCode = 409;
+            throw e;
+          }
+        }
+        if (prodSku) {
+          const dupProdSku = db.prepare(
+            "SELECT id, description FROM products WHERE user_id = ? AND sku = ? AND (? IS NULL OR id != ?)"
+          ).get(userId, prodSku, productId, productId) as any;
+          if (dupProdSku) {
+            const e: any = new Error(`SKU ${prodSku} já cadastrado no produto #${dupProdSku.id} (${dupProdSku.description}).`);
+            e.statusCode = 409;
+            throw e;
+          }
+        }
+        if (Array.isArray(variants)) {
+          const seenVarEans = new Set<string>();
+          const seenVarSkus = new Set<string>();
+          for (const v of variants) {
+            const vId = v.id ? parseInt(v.id) : null;
+            const vEan = String(v.barcode || '').trim();
+            const vSku = String(v.sku || '').trim();
+            if (vEan) {
+              if (seenVarEans.has(vEan)) {
+                const e: any = new Error(`EAN ${vEan} duplicado entre variações deste produto.`);
+                e.statusCode = 409;
+                throw e;
+              }
+              seenVarEans.add(vEan);
+              const dupV = db.prepare(
+                "SELECT id, sku FROM product_variants WHERE user_id = ? AND barcode = ? AND (? IS NULL OR id != ?)"
+              ).get(userId, vEan, vId, vId) as any;
+              if (dupV) {
+                const e: any = new Error(`EAN ${vEan} já cadastrado na variação #${dupV.id} (SKU ${dupV.sku}).`);
+                e.statusCode = 409;
+                throw e;
+              }
+            }
+            if (vSku) {
+              if (seenVarSkus.has(vSku)) {
+                const e: any = new Error(`SKU ${vSku} duplicado entre variações deste produto.`);
+                e.statusCode = 409;
+                throw e;
+              }
+              seenVarSkus.add(vSku);
+              const dupVSku = db.prepare(
+                "SELECT id, sku FROM product_variants WHERE user_id = ? AND sku = ? AND (? IS NULL OR id != ?)"
+              ).get(userId, vSku, vId, vId) as any;
+              if (dupVSku) {
+                const e: any = new Error(`SKU ${vSku} já cadastrado na variação #${dupVSku.id}.`);
+                e.statusCode = 409;
+                throw e;
+              }
+            }
+          }
+        }
 
         // Regra v0.4.8: na edição, preserva fotografias existentes quando o campo vier omitido/null sem remoção explícita
         const resolveImg = (incoming: any, existing: any, explicitRemove?: boolean) => {
@@ -3207,9 +3942,54 @@ async function startServer() {
 
         const hasVariants = (Array.isArray(variants) && variants.length > 0) ? 1 : (product.has_variants ? 1 : 0);
         
-        // Se tem variações, o estoque do produto pai é a soma das variações
+        // Proteção contra alterações simultâneas de estoque (v0.4.23 — simples, variações e parâmetro ausente)
         let computedStock = Number(product.stock) || 0;
+        if (hasVariants === 0 && existingProd) {
+          const dbStk = Number(existingProd.stock || 0);
+          if (product.expected_stock !== undefined && product.expected_stock !== null) {
+            const expectedStk = Number(product.expected_stock);
+            if (computedStock === expectedStk) {
+              // Operador editou apenas preço/nome/foto: preserva estoque vivo do banco
+              computedStock = dbStk;
+            } else if (dbStk !== expectedStk) {
+              const e: any = new Error(
+                `Conflito de concorrência no estoque: o produto #${existingProd.id} mudou de ${expectedStk} para ${dbStk} un. durante a edição. Atualize os dados antes de salvar.`
+              );
+              e.statusCode = 409;
+              throw e;
+            }
+          } else if (isMobileClient) {
+            // Edição Mobile sem expected_stock nunca pode sobrescrever silenciosamente o estoque vivo do banco
+            computedStock = dbStk;
+          }
+        }
         if (hasVariants === 1 && Array.isArray(variants)) {
+          for (const v of variants) {
+            const vId = v.id ? parseInt(v.id) : null;
+            if (vId && productId) {
+              const existingVar = db.prepare(
+                "SELECT id, stock FROM product_variants WHERE id = ? AND product_id = ?"
+              ).get(vId, productId) as any;
+              if (existingVar) {
+                const dbVarStk = Number(existingVar.stock || 0);
+                const incomingVarStk = Number(v.stock) || 0;
+                if (v.expected_stock !== undefined && v.expected_stock !== null) {
+                  const expVarStk = Number(v.expected_stock);
+                  if (incomingVarStk === expVarStk) {
+                    v.stock = dbVarStk;
+                  } else if (dbVarStk !== expVarStk) {
+                    const e: any = new Error(
+                      `Conflito de concorrência na variação #${existingVar.id}: o estoque mudou de ${expVarStk} para ${dbVarStk} un. durante a edição. Atualize os dados antes de salvar.`
+                    );
+                    e.statusCode = 409;
+                    throw e;
+                  }
+                } else if (isMobileClient) {
+                  v.stock = dbVarStk;
+                }
+              }
+            }
+          }
           computedStock = variants.reduce((acc: number, v: any) => acc + (Number(v.stock) || 0), 0);
         }
 
@@ -3355,14 +4135,57 @@ async function startServer() {
           }
         }
 
-        return productId;
+        if (existingProd && productId) {
+          db.prepare("UPDATE products SET record_version = COALESCE(record_version, 1) + 1 WHERE id = ?").run(productId);
+        }
+
+        if (idemKey) {
+          db.prepare(`
+            INSERT INTO product_save_idempotency (idempotency_key, user_id, environment, request_hash, saved_product_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `).run(idemKey, userId, envName, requestHash, productId, new Date().toISOString());
+        }
+
+        return { id: productId, idempotent_replay: false };
       });
 
-      const savedId = saveTx();
+      const txRes = saveTx();
+      const savedId = txRes.id;
+      if (txRes.idempotent_replay) {
+        return res.json({ success: true, id: savedId, idempotent_replay: true });
+      }
+
+      // 5. Registro de auditoria completo (Mobile / Web)
+      try {
+        logAudit({
+          correlation_id: `prod-${savedId}-${Date.now()}`,
+          user_id: userId,
+          username: req.user?.username || 'admin',
+          role: req.user?.role || 'admin',
+          action: product.id ? (isMobileClient ? 'MOBILE_PRODUCT_UPDATE' : 'PRODUCT_UPDATE') : (isMobileClient ? 'MOBILE_PRODUCT_CREATE' : 'PRODUCT_CREATE'),
+          module: isMobileClient ? 'Produtos (Mobile)' : 'Produtos',
+          record_id: String(savedId),
+          after_state: {
+            id: savedId,
+            description: product.description,
+            sku: product.sku || null,
+            barcode: product.barcode || null,
+            variants_count: Array.isArray(variants) ? variants.length : 0,
+            origin: isMobileClient ? 'KOMBAT_MOBILE_AI' : 'WEB_ERP',
+          },
+          reason: product.id ? 'Edição de produto via ERP Save' : 'Cadastro de produto via ERP Save',
+          ip_address: req.ip,
+          user_agent: req.get('user-agent'),
+        });
+      } catch (auditErr) {
+        console.warn('[PRODUCT AUDIT WARN]', auditErr);
+      }
+
       res.json({ success: true, id: savedId });
     } catch (err: any) {
       console.error('ERRO AO SALVAR PRODUTO ERP:', err);
-      res.status(500).json({ error: err.message });
+      const status = Number(err?.statusCode) || 500;
+      res.status(status).json({ error: err.message });
     }
   });
 
@@ -3391,7 +4214,11 @@ async function startServer() {
         params.push(...updates.variantIds);
       }
 
-      db.prepare(sql).run(...params);
+      const runVariantBatchTx = db.transaction(() => {
+        db.prepare(sql).run(...params);
+        db.prepare("UPDATE products SET record_version = COALESCE(record_version, 1) + 1 WHERE id = ? AND user_id = ?").run(productId, userId);
+      });
+      runVariantBatchTx();
       res.json({ success: true });
     } catch (err: any) {
       console.error('ERRO NA ATUALIZAÇÃO EM LOTE DE VARIAÇÕES:', err);
