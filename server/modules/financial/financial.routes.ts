@@ -5,6 +5,7 @@ import { Router, Request, Response, NextFunction } from "express";
 import { FinancialService, FinancialValidationError } from "./financial.service.js";
 import { FeesService } from "../fees/fees.service.js";
 import { DueTodayService } from "./due-today.service.js";
+import { CustomerClosingService, ClosingStatusFilter } from "./customer-closing.service.js";
 
 export interface FinancialRouterDeps {
   service: FinancialService;
@@ -322,6 +323,38 @@ export function createFinancialRouter(deps: FinancialRouterDeps): Router {
     try {
       const saved = dueTodayService.saveTemplate(String(req.body?.template || ''));
       res.json({ success: true, template: saved });
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  // 13. Fechamento de Clientes (somente leitura — relatório de conferência sem alterações financeiras)
+  const customerClosingService = new CustomerClosingService((service as any).db);
+
+  router.get('/customer-closing/customers', authenticateToken, requireFinancialRead, (req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      res.json(customerClosingService.listCustomers(search));
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  router.get('/customer-closing/:customerId', authenticateToken, requireFinancialRead, (req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const customerId = Number(req.params.customerId);
+      if (!customerId || Number.isNaN(customerId)) {
+        return res.status(400).json({ error: 'ID do cliente inválido.' });
+      }
+      const data = customerClosingService.getCustomerClosing({
+        customerId,
+        startDate: typeof req.query.startDate === 'string' ? req.query.startDate : undefined,
+        endDate: typeof req.query.endDate === 'string' ? req.query.endDate : undefined,
+        statusFilter: (typeof req.query.statusFilter === 'string' ? req.query.statusFilter : 'all') as ClosingStatusFilter
+      });
+      res.json(data);
     } catch (err) {
       handleErr(res, err);
     }
