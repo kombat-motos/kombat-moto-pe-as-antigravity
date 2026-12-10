@@ -1744,21 +1744,25 @@ async function startServer() {
     if (m === 'GET' && (p === '/api/auth/me' || p === '/api/mobile/status')) return true;
     if (m === 'POST' && p === '/api/mobile/logout') return true;
 
-    // Leitura de catálogo, detalhes, categorias, variações e fotos
+    // Leitura de catálogo, detalhes, categorias, variações, fotos, lookup EAN e consumo Ozzy AI
     if (scopes.includes('products:read')) {
       if (m === 'GET' && (
         p === '/api/products' ||
         p === '/api/products/search' ||
         p === '/api/products/categories' ||
         p === '/api/categories' ||
+        p === '/api/smart-cadastro/lookup-barcode' ||
+        p === '/api/ozzy/engine/usage' ||
         /^\/api\/products\/\d+$/.test(p) ||
         /^\/api\/products\/\d+\/details$/.test(p) ||
         /^\/api\/products\/barcode\/[^/]+$/.test(p)
       )) return true;
 
-      // Verificação de duplicidades e análise inteligente Ozzy AI
+      // Verificação de duplicidades e análise inteligente Ozzy AI (sem gravação)
       if (m === 'POST' && (
         p === '/api/products/check-duplicates' ||
+        p === '/api/smart-cadastro/check-duplicates' ||
+        p === '/api/smart-cadastro/interpret-ia' ||
         p.startsWith('/api/ai/')
       )) return true;
     }
