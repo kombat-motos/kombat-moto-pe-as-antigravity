@@ -6,6 +6,7 @@ import { StockListView } from './stock/StockListView';
 import { StockCardView } from './stock/StockCardView';
 import { ProductDetailsDrawer } from './stock/ProductDetailsDrawer';
 import { BulkCategoryModal } from './stock/BulkCategoryModal';
+import { BulkLocationModal } from './stock/BulkLocationModal';
 import { KombatInventarioProModal } from './Inventory/KombatInventarioProModal';
 import LabelAssistantModal from './labels/LabelAssistantModal';
 import { LabelPrintableItem } from '../utils/variantLabelHelper';
@@ -139,6 +140,7 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
   // Ficha Completa do Produto (Drawer)
   const [drawerProduct, setDrawerProduct] = useState<Product | null>(null);
   const [isBulkCategoryModalOpen, setIsBulkCategoryModalOpen] = useState(false);
+  const [isBulkLocationModalOpen, setIsBulkLocationModalOpen] = useState(false);
   const [isInventarioProOpen, setIsInventarioProOpen] = useState(false);
   const [variantLabelSingle, setVariantLabelSingle] = useState<LabelPrintableItem | null>(null);
   const [variantLabelBatch, setVariantLabelBatch] = useState<LabelPrintableItem[]>([]);
@@ -490,6 +492,7 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
         onOpenMassCreditUpdate={() => setIsMassCreditUpdateModalOpen(true)}
         onOpenMassWholesaleUpdate={setIsMassWholesaleUpdateModalOpen ? () => setIsMassWholesaleUpdateModalOpen(true) : undefined}
         onOpenBulkCategoryModal={() => setIsBulkCategoryModalOpen(true)}
+        onOpenBulkLocationModal={() => setIsBulkLocationModalOpen(true)}
         onAddNewProduct={onAddProduct}
         selectedProductIds={selectedProductIds}
         onClearSelection={() => setSelectedProductIds([])}
@@ -590,6 +593,19 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
         products={products}
         initialSelectedIds={selectedProductIds}
         availableCategories={availableCategories}
+        onSuccess={() => {
+          setSelectedProductIds([]);
+          fetchData();
+        }}
+      />
+
+      {/* ── 5B. Modal de Localização em Massa ── */}
+      <BulkLocationModal
+        isOpen={isBulkLocationModalOpen}
+        onClose={() => setIsBulkLocationModalOpen(false)}
+        products={products}
+        initialSelectedIds={selectedProductIds}
+        availableLocations={availableLocations}
         onSuccess={() => {
           setSelectedProductIds([]);
           fetchData();

@@ -13,7 +13,8 @@ import {
   X, 
   SlidersHorizontal,
   RotateCcw,
-  FolderEdit
+  FolderEdit,
+  MapPin
 } from 'lucide-react';
 import { QuickFilterType } from './types';
 
@@ -49,6 +50,7 @@ interface StockToolbarProps {
   onOpenMassCreditUpdate: () => void;
   onOpenMassWholesaleUpdate?: () => void;
   onOpenBulkCategoryModal: () => void;
+  onOpenBulkLocationModal: () => void;
   onAddNewProduct: () => void;
   selectedProductIds: number[];
   onClearSelection: () => void;
@@ -79,6 +81,7 @@ export const StockToolbar: React.FC<StockToolbarProps> = ({
   onOpenMassCreditUpdate,
   onOpenMassWholesaleUpdate,
   onOpenBulkCategoryModal,
+  onOpenBulkLocationModal,
   onAddNewProduct,
   selectedProductIds,
   onClearSelection,
@@ -437,6 +440,15 @@ export const StockToolbar: React.FC<StockToolbarProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onOpenBulkLocationModal}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-sky-600 hover:bg-sky-700 text-white rounded-lg text-xs font-bold uppercase transition-all shadow-2xs cursor-pointer"
+            >
+              <MapPin size={14} />
+              Localização em Massa
+            </button>
+
             <button
               type="button"
               onClick={onOpenBulkCategoryModal}

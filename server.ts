@@ -3714,6 +3714,44 @@ async function startServer() {
       res.status(500).json({ error: err.message });
     }
   });
+
+  app.post("/api/products/mass-location-update", authenticateToken, (req, res) => {
+    try {
+      const { location, productIds } = req.body;
+      const userId = req.user!.id;
+
+      if (!Array.isArray(productIds) || productIds.length === 0) {
+        return res.status(400).json({ error: "Selecione pelo menos um produto para alterar a localização." });
+      }
+
+      const cleanLocation = typeof location === 'string' ? location.trim() : '';
+      const validIds = productIds.map((id: any) => Number(id)).filter((id: number) => !isNaN(id) && id > 0);
+
+      if (validIds.length === 0) {
+        return res.status(400).json({ error: "Nenhum ID de produto válido informado." });
+      }
+
+      const updateStmt = db.prepare("UPDATE products SET location = ?, record_version = COALESCE(record_version, 1) + 1 WHERE id = ? AND user_id = ?");
+      const runBatch = db.transaction((ids: number[], loc: string) => {
+        let updatedCount = 0;
+        for (const id of ids) {
+          const info = updateStmt.run(loc, id, userId);
+          updatedCount += info.changes;
+        }
+        return updatedCount;
+      });
+
+      const updatedCount = runBatch(validIds, cleanLocation);
+      try {
+        catalogService.invalidateCache();
+      } catch {}
+
+      res.json({ success: true, updatedCount, location: cleanLocation });
+    } catch (err: any) {
+      console.error('ERRO AO ATUALIZAR LOCALIZAÇÃO EM MASSA:', err);
+      res.status(500).json({ error: err.message });
+    }
+  });
   app.delete("/api/products/:id", authenticateToken, (req, res) => {
     db.prepare("DELETE FROM products WHERE id = ? AND user_id = ?").run(req.params.id, req.user!.id);
     res.json({ success: true });
